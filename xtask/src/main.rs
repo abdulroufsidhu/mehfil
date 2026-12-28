@@ -24,7 +24,7 @@ fn root() -> PathBuf {
 
 fn dist() {
     let root = root();
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let cargo = wasm_cargo();
     for entry in std::fs::read_dir(root.join("extensions")).expect("extensions/") {
         let dir = entry.unwrap().path();
         let manifest = dir.join("manifest.toml");
@@ -67,6 +67,48 @@ fn dist() {
         let size = std::fs::metadata(out.join(&entry_name)).unwrap().len();
         println!("packaged {id} -> {} ({} KiB)", out.display(), size / 1024);
     }
+}
+
+/// A cargo that can build for wasm32. The cargo running us may be a system
+/// toolchain without that target (e.g. Arch's `rust` package), in which case
+/// rustup's cargo is used: it honours `rust-toolchain.toml` and installs the
+/// target listed there.
+fn wasm_cargo() -> PathBuf {
+    let current = PathBuf::from(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let has_wasm = Command::new(&rustc)
+        .args([
+            "--print",
+            "target-libdir",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .is_some_and(|dir| std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()));
+    if has_wasm {
+        return current;
+    }
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(rustup_cargo) = home.map(|h| h.join("bin/cargo")) {
+        if rustup_cargo.exists() && rustup_cargo != current {
+            eprintln!(
+                "xtask: {} has no wasm32 target, using rustup's {}",
+                current.display(),
+                rustup_cargo.display()
+            );
+            return rustup_cargo;
+        }
+    }
+    eprintln!(
+        "xtask: this Rust toolchain cannot build for wasm32-unknown-unknown.\n\
+         Install rustup (https://rustup.rs), or on Arch: sudo pacman -S rust-wasm"
+    );
+    exit(1);
 }
 
 fn field_opt(text: &str, key: &str) -> Option<String> {
