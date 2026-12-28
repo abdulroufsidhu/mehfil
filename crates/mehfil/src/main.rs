@@ -13,15 +13,14 @@ mod runtime;
 mod session;
 mod ui;
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use bevy::window::{PresentMode, PrimaryWindow};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use mehfil_net::lobby::{self, Lobby};
-use mehfil_net::mesh::{Mesh, Policy};
+use mehfil_net::mesh::{Mesh, MeshState, Policy};
 
 use extension::Extension;
 use session::Sim;
@@ -54,8 +53,8 @@ pub struct Opts {
     pub quit_after: Option<f32>,
 }
 
-/// All platform state. Lives on the main thread: the rollback session and
-/// the shared mesh are deliberately single-threaded.
+/// All platform state. Lives on the main thread, because the rollback session
+/// is single-threaded. The mesh runs its own I/O threads behind it.
 pub struct Platform {
     pub opts: Opts,
     pub name: String,
@@ -64,7 +63,7 @@ pub struct Platform {
     pub selected: usize,
     pub mode: u32,
     pub param: u32,
-    pub mesh: Option<Rc<RefCell<Mesh>>>,
+    pub mesh: Option<Arc<Mesh>>,
     pub mesh_error: Option<String>,
     pub policy: Policy,
     pub input_delay: usize,
@@ -149,9 +148,9 @@ impl Platform {
         let wants = self.ext().is_some_and(|e| e.multiplayer().is_some());
         if wants && self.mesh.is_none() {
             match Mesh::new(&self.name) {
-                Ok(mut m) => {
-                    m.policy = self.policy;
-                    self.mesh = Some(Rc::new(RefCell::new(m)));
+                Ok(m) => {
+                    m.set_policy(self.policy);
+                    self.mesh = Some(Arc::new(m));
                     self.mesh_error = None;
                 }
                 Err(e) => self.mesh_error = Some(e.to_string()),
@@ -164,13 +163,13 @@ impl Platform {
     pub fn set_policy(&mut self, policy: Policy) {
         self.policy = policy;
         if let Some(m) = &self.mesh {
-            m.borrow_mut().policy = policy;
+            m.set_policy(policy);
         }
     }
 
     pub fn rename(&mut self, name: String) {
         if let Some(m) = &self.mesh {
-            m.borrow_mut().name = name.clone();
+            m.set_name(&name);
         }
         self.name = name;
     }
@@ -201,7 +200,7 @@ impl Platform {
         };
         let max = ext.multiplayer().map(|m| m.max_players).unwrap_or(1);
         let lobby = Lobby::host(
-            &mesh.borrow(),
+            &mesh,
             ext.id(),
             &ext.manifest.game.version,
             self.mode,
@@ -227,7 +226,7 @@ impl Platform {
 
     pub fn leave(&mut self) {
         if let (Some(lobby), Some(mesh)) = (&self.lobby, &self.mesh) {
-            lobby.leave(&mut mesh.borrow_mut());
+            lobby.leave(mesh);
         }
         self.lobby = None;
         self.sim = None;
@@ -237,7 +236,7 @@ impl Platform {
 
     pub fn browse(&self) -> Vec<lobby::Found> {
         match (&self.mesh, self.ext()) {
-            (Some(m), Some(e)) => lobby::browse(&m.borrow(), e.id())
+            (Some(m), Some(e)) => lobby::browse(m, e.id())
                 .into_iter()
                 .filter(|f| !f.advert.started)
                 .collect(),
@@ -265,15 +264,9 @@ fn default_name() -> String {
 fn net_system(mut p: NonSendMut<Platform>, mut exit: MessageWriter<AppExit>) {
     let p = &mut *p;
     if let Some(mesh) = p.mesh.clone() {
-        {
-            let mut m = mesh.borrow_mut();
-            // During a game the rollback session polls the mesh itself.
-            if p.sim.is_none() {
-                m.poll();
-            }
-            if let Some(lobby) = &mut p.lobby {
-                lobby.update(&mut m);
-            }
+        // The mesh receives on its own threads; this only drives the lobby.
+        if let Some(lobby) = &mut p.lobby {
+            lobby.update(&mesh);
         }
 
         // Automation: host waits for N players, joiner picks the first session.
@@ -319,7 +312,7 @@ fn net_system(mut p: NonSendMut<Platform>, mut exit: MessageWriter<AppExit>) {
 
         if p.opts.log_net && p.last_log.elapsed() > Duration::from_secs(2) {
             p.last_log = Instant::now();
-            log_net(p, &mesh.borrow());
+            log_net(p, &mesh.view());
         }
     }
 
@@ -344,7 +337,7 @@ fn net_system(mut p: NonSendMut<Platform>, mut exit: MessageWriter<AppExit>) {
     }
 }
 
-fn log_net(p: &Platform, mesh: &Mesh) {
+fn log_net(p: &Platform, mesh: &MeshState) {
     for peer in mesh.peers() {
         let mut line = format!("net: {} [{}] dup={}", peer.name, peer.id, peer.duplicates);
         for path in &peer.paths {

@@ -128,7 +128,7 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
             ui.separator();
             match (&p.mesh, &p.mesh_error) {
                 (Some(m), _) => {
-                    let m = m.borrow();
+                    let m = m.view();
                     let links: Vec<String> = m
                         .links()
                         .iter()
@@ -356,7 +356,7 @@ fn lobby(ctx: &egui::Context, p: &mut Platform) {
     egui::CentralPanel::default().show(&mut root, |ui| {
         header(ui, "Lobby");
         let Some(ext) = ext else { return };
-        let me = p.mesh.as_ref().map(|m| m.borrow().me);
+        let me = p.mesh.as_ref().map(|m| m.me);
         let is_host = p.lobby.as_ref().is_some_and(|l| l.is_host());
         let roster = p.lobby.as_ref().and_then(|l| l.roster()).cloned();
         ui.add_space(10.0);
@@ -394,7 +394,7 @@ fn lobby(ctx: &egui::Context, p: &mut Platform) {
                     let rtt = p
                         .mesh
                         .as_ref()
-                        .and_then(|mesh| mesh.borrow().peer(m.peer).and_then(|pe| pe.rtt_ms()));
+                        .and_then(|mesh| mesh.view().peer(m.peer).and_then(|pe| pe.rtt_ms()));
                     egui::Frame::new()
                         .fill(CARD)
                         .corner_radius(8.0)
@@ -536,7 +536,7 @@ fn net_window(ctx: &egui::Context, p: &mut Platform) {
                 ui.label(RichText::new("Networking is off for this game.").color(MUTED));
                 return;
             };
-            let mesh = mesh.borrow();
+            let mesh = mesh.view();
             ui.label(RichText::new(format!("This device: {} [{}]", mesh.name, mesh.me)).small().color(MUTED));
             for (i, l) in mesh.links().iter().enumerate() {
                 ui.label(RichText::new(format!("link {i}: {} → {}", mesh.link_label(i), l.local_addr())).small().monospace());

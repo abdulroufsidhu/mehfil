@@ -1,8 +1,7 @@
 //! Drives a game's simulation: solo, a local determinism check, or a
 //! rollback session with peers over the mesh.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
@@ -131,10 +130,10 @@ impl Sim {
     pub fn online(
         ext: &Extension,
         roster: &Roster,
-        mesh: Rc<RefCell<Mesh>>,
+        mesh: Arc<Mesh>,
         input_delay: usize,
     ) -> Result<Self, String> {
-        let me = mesh.borrow().me;
+        let me = mesh.me;
         let local = roster.handle_of(me).ok_or("not in the roster")?;
         let mut builder = SessionBuilder::<GgrsConfig>::new()
             .with_num_players(roster.members.len())

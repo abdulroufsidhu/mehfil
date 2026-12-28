@@ -35,6 +35,9 @@ xtask                packaging: `cargo xtask dist`
   `all`, or `adaptive` / `best`) and the receiver de-duplicates by sequence
   number. The F3 overlay shows each path's RTT, jitter, loss and how often it
   delivered first.
+* **Networking runs on its own threads.** One receiver per link blocks on its
+  socket, so pings are answered and inputs are queued the instant they land,
+  independent of the frame rate; a timer thread sends beacons and pings.
 
 ## Build and run
 

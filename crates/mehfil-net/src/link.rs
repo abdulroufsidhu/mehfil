@@ -90,13 +90,17 @@ pub struct UdpLink {
     impair: Option<Impair>,
     delayed: VecDeque<(Instant, SocketAddr, Vec<u8>)>,
     rng: u64,
-    buf: Vec<u8>,
 }
+
+/// How long a receiver thread blocks before re-checking whether to stop.
+pub const RECV_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl UdpLink {
     pub fn bind(name: &str, kind: LinkKind, ip: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_nonblocking(true)?;
+        // Blocking with a timeout: a dedicated thread waits on each link, so a
+        // packet is handled the moment it arrives rather than once per frame.
+        socket.set_read_timeout(Some(RECV_TIMEOUT))?;
         let bound = DATA_PORTS
             .clone()
             .any(|port| socket.bind(&SocketAddrV4::new(ip, port).into()).is_ok());
@@ -120,7 +124,6 @@ impl UdpLink {
             impair: Impair::from_env(name),
             delayed: VecDeque::new(),
             rng: crate::random_u64() | 1,
-            buf: vec![0; 2048],
         })
     }
 
@@ -182,21 +185,18 @@ impl UdpLink {
             .send_to(data, SocketAddrV4::new(DISCOVERY_GROUP, DISCOVERY_PORT));
     }
 
-    /// Flushes delayed packets that are due, then reads everything waiting.
-    pub fn recv(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
-        let now = Instant::now();
+    /// A second handle to the socket, for the thread that receives on it.
+    pub fn receiver(&self) -> io::Result<UdpSocket> {
+        self.socket.try_clone()
+    }
+
+    /// Sends simulated-delay packets that are due; returns when the next one is.
+    pub fn flush_delayed(&mut self, now: Instant) -> Option<Instant> {
         while self.delayed.front().is_some_and(|(at, _, _)| *at <= now) {
             let (_, to, data) = self.delayed.pop_front().unwrap();
             let _ = self.socket.send_to(&data, to);
         }
-        loop {
-            match self.socket.recv_from(&mut self.buf) {
-                Ok((n, from)) => out.push((from, self.buf[..n].to_vec())),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                // e.g. ICMP port unreachable surfacing as ConnectionReset on Windows.
-                Err(_) => continue,
-            }
-        }
+        self.delayed.front().map(|(at, _, _)| *at)
     }
 }
 
@@ -236,7 +236,7 @@ pub fn open_discovery_socket(links: &[UdpLink]) -> io::Result<UdpSocket> {
     socket.set_reuse_address(true)?;
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
     socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
+    socket.set_read_timeout(Some(RECV_TIMEOUT))?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT).into())?;
     let mut joined = false;
     for link in links.iter().filter(|l| l.kind != LinkKind::Loopback) {

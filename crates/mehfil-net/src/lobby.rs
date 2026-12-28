@@ -73,7 +73,8 @@ pub struct Found {
 
 /// Lists open sessions for `game_id` among the mesh's peers.
 pub fn browse(mesh: &Mesh, game_id: &str) -> Vec<Found> {
-    let mut found: Vec<Found> = mesh
+    let view = mesh.view();
+    let mut found: Vec<Found> = view
         .peers()
         .filter_map(|p| {
             let advert: HostAdvert = bincode::deserialize(&p.advert).ok()?;
@@ -122,7 +123,7 @@ impl Lobby {
             started: false,
             members: vec![Member {
                 peer: mesh.me,
-                name: mesh.name.clone(),
+                name: mesh.name(),
                 team: 0,
             }],
         };
@@ -187,8 +188,8 @@ impl Lobby {
         }
     }
 
-    /// Processes lobby messages and timers. Call every frame after `mesh.poll()`.
-    pub fn update(&mut self, mesh: &mut Mesh) {
+    /// Processes lobby messages and timers. Call every frame.
+    pub fn update(&mut self, mesh: &Mesh) {
         let mut inbox = Vec::new();
         while let Some((from, bytes)) = mesh.recv(channel::LOBBY) {
             if let Ok(msg) = bincode::deserialize::<Msg>(&bytes) {
@@ -209,8 +210,7 @@ impl Lobby {
                                 && !roster.started
                                 && roster.members.len() < *max_players as usize
                             {
-                                let name =
-                                    mesh.peer(from).map(|p| p.name.clone()).unwrap_or_default();
+                                let name = mesh.peer_name(from).unwrap_or_default();
                                 let team = (roster.members.len() % 2) as u8;
                                 roster.members.push(Member {
                                     peer: from,
@@ -233,7 +233,7 @@ impl Lobby {
                     let me = mesh.me;
                     roster
                         .members
-                        .retain(|m| m.peer == me || mesh.peer(m.peer).is_some());
+                        .retain(|m| m.peer == me || mesh.peer_name(m.peer).is_some());
                     if roster.members.len() != before {
                         *next_roster = now;
                     }
@@ -289,7 +289,7 @@ impl Lobby {
     }
 
     /// Leaves the session (best effort) and stops advertising.
-    pub fn leave(&self, mesh: &mut Mesh) {
+    pub fn leave(&self, mesh: &Mesh) {
         if let Self::Client { host, session, .. } = self {
             let bytes = bincode::serialize(&Msg::Leave { session: *session }).unwrap_or_default();
             mesh.send(*host, channel::LOBBY, &bytes);

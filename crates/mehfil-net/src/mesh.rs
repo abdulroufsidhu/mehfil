@@ -9,6 +9,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -170,12 +172,32 @@ impl Peer {
     }
 }
 
+/// A handle to the mesh. Cheap to share: all state sits behind one lock, and
+/// background threads do the receiving and the timed work:
+///
+/// * one receiver thread per link, blocked on its socket, so pings are
+///   answered and data is queued the moment it arrives, whatever the game's
+///   frame rate is doing;
+/// * one thread for discovery beacons;
+/// * one timer thread for beacons, pings, peer expiry and simulated delay.
+///
+/// Sends happen directly on the caller's thread, with no queueing.
 pub struct Mesh {
+    pub me: PeerId,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    state: Mutex<MeshState>,
+    stop: AtomicBool,
+}
+
+/// Everything the mesh knows. Read it through [`Mesh::view`].
+pub struct MeshState {
     pub me: PeerId,
     pub name: String,
     pub policy: Policy,
     links: Vec<UdpLink>,
-    discovery: Option<UdpSocket>,
     peers: HashMap<PeerId, Peer>,
     advert: Vec<u8>,
     inbox: [VecDeque<(PeerId, Vec<u8>)>; channel::COUNT],
@@ -183,7 +205,6 @@ pub struct Mesh {
     next_beacon: Instant,
     next_ping: Instant,
     scratch: Vec<u8>,
-    rx: Vec<(SocketAddr, Vec<u8>)>,
 }
 
 impl Mesh {
@@ -202,24 +223,146 @@ impl Mesh {
                 None
             }
         };
+        let receivers: Vec<(usize, UdpSocket, String)> = links
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, l.receiver().ok()?, l.name.clone())))
+            .collect();
+        let me = PeerId(crate::random_u64());
         let now = Instant::now();
-        Ok(Self {
-            me: PeerId(crate::random_u64()),
-            name: name.to_owned(),
-            policy: Policy::default(),
-            links,
-            discovery,
-            peers: HashMap::new(),
-            advert: Vec::new(),
-            inbox: Default::default(),
-            epoch: now,
-            next_beacon: now,
-            next_ping: now,
-            scratch: Vec::with_capacity(packet::MAX_PACKET),
-            rx: Vec::new(),
-        })
+        let shared = Arc::new(Shared {
+            state: Mutex::new(MeshState {
+                me,
+                name: name.to_owned(),
+                policy: Policy::default(),
+                links,
+                peers: HashMap::new(),
+                advert: Vec::new(),
+                inbox: Default::default(),
+                epoch: now,
+                next_beacon: now,
+                next_ping: now,
+                scratch: Vec::with_capacity(packet::MAX_PACKET),
+            }),
+            stop: AtomicBool::new(false),
+        });
+
+        for (link, socket, name) in receivers {
+            let shared = shared.clone();
+            spawn(&format!("mehfil-rx-{name}"), move || {
+                receive_loop(&shared, socket, Some(link))
+            })?;
+        }
+        if let Some(socket) = discovery {
+            let shared = shared.clone();
+            spawn("mehfil-discovery", move || {
+                receive_loop(&shared, socket, None)
+            })?;
+        }
+        {
+            let shared = shared.clone();
+            spawn("mehfil-timer", move || timer_loop(&shared))?;
+        }
+        Ok(Self { me, shared })
     }
 
+    /// Locks the mesh state for reading. Keep the guard short-lived, and do
+    /// not call other `Mesh` methods while holding it.
+    pub fn view(&self) -> MutexGuard<'_, MeshState> {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sends `data` on `channel` to `to`, over the paths the policy picks.
+    pub fn send(&self, to: PeerId, channel: u8, data: &[u8]) {
+        self.view().send(to, channel, data);
+    }
+
+    /// Next message received on `channel`, if any.
+    pub fn recv(&self, channel: u8) -> Option<(PeerId, Vec<u8>)> {
+        self.view().inbox[channel as usize].pop_front()
+    }
+
+    /// Sets the advert included in this device's discovery beacons.
+    pub fn set_advert(&self, advert: Vec<u8>) {
+        let mut st = self.view();
+        if st.advert != advert {
+            st.advert = advert;
+            // Announce changes right away.
+            st.next_beacon = Instant::now();
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.view().name.clone()
+    }
+
+    pub fn set_name(&self, name: &str) {
+        let mut st = self.view();
+        st.name = name.to_owned();
+        st.next_beacon = Instant::now();
+    }
+
+    pub fn set_policy(&self, policy: Policy) {
+        self.view().policy = policy;
+    }
+
+    /// Display name of a peer, if it is known.
+    pub fn peer_name(&self, id: PeerId) -> Option<String> {
+        self.view().peers.get(&id).map(|p| p.name.clone())
+    }
+}
+
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        // Threads notice within one receive timeout and release the sockets.
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .map(|_| ())
+}
+
+/// Blocks on one socket and handles each packet as it lands. `link` is
+/// `None` for the discovery socket.
+fn receive_loop(shared: &Shared, socket: UdpSocket, link: Option<usize>) {
+    let mut buf = [0u8; 2048];
+    while !shared.stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let at = Instant::now();
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match link {
+                    Some(link) => st.handle(link, from, &buf[..n], at),
+                    None => st.handle_discovery(from, &buf[..n]),
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            // e.g. ICMP port unreachable surfacing as ConnectionReset on Windows.
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn timer_loop(shared: &Shared) {
+    while !shared.stop.load(Ordering::Relaxed) {
+        let next = {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.run_timers(Instant::now())
+        };
+        let wait = next.saturating_duration_since(Instant::now());
+        std::thread::sleep(wait.clamp(Duration::from_micros(500), Duration::from_millis(50)));
+    }
+}
+
+impl MeshState {
     pub fn links(&self) -> &[UdpLink] {
         &self.links
     }
@@ -232,21 +375,7 @@ impl Mesh {
         self.peers.get(&id)
     }
 
-    /// Sets the advert included in this device's discovery beacons.
-    pub fn set_advert(&mut self, advert: Vec<u8>) {
-        if self.advert != advert {
-            self.advert = advert;
-            // Announce changes right away.
-            self.next_beacon = Instant::now();
-        }
-    }
-
-    fn micros(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
-    }
-
-    /// Sends `data` on `channel` to `to`, over the paths the policy picks.
-    pub fn send(&mut self, to: PeerId, channel: u8, data: &[u8]) {
+    fn send(&mut self, to: PeerId, channel: u8, data: &[u8]) {
         let Some(peer) = self.peers.get_mut(&to) else {
             return;
         };
@@ -278,23 +407,8 @@ impl Mesh {
         }
     }
 
-    /// Next message received on `channel`, if any. Call [`Mesh::poll`] first.
-    pub fn recv(&mut self, channel: u8) -> Option<(PeerId, Vec<u8>)> {
-        self.inbox[channel as usize].pop_front()
-    }
-
-    /// Reads every socket and runs timers. Call at least once per frame.
-    pub fn poll(&mut self) {
-        let now = Instant::now();
-        self.read_discovery();
-        for link in 0..self.links.len() {
-            let mut rx = std::mem::take(&mut self.rx);
-            self.links[link].recv(&mut rx);
-            for (from, data) in rx.drain(..) {
-                self.handle(link, from, &data);
-            }
-            self.rx = rx;
-        }
+    /// Beacons, pings, expiry and simulated delay. Returns when to run next.
+    fn run_timers(&mut self, now: Instant) -> Instant {
         if now >= self.next_beacon {
             self.next_beacon = now + BEACON_EVERY;
             self.send_beacons();
@@ -305,34 +419,27 @@ impl Mesh {
         }
         self.peers
             .retain(|_, p| p.last_seen.elapsed() < PEER_TIMEOUT);
-    }
-
-    fn read_discovery(&mut self) {
-        let Some(sock) = &self.discovery else { return };
-        let mut buf = [0u8; 2048];
-        let mut got = Vec::new();
-        loop {
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) => got.push((from, buf[..n].to_vec())),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+        let mut next = self.next_beacon.min(self.next_ping);
+        for link in &mut self.links {
+            if let Some(due) = link.flush_delayed(now) {
+                next = next.min(due);
             }
         }
-        for (from, data) in got {
-            let Some((h, payload)) = packet::decode(&data) else {
-                continue;
-            };
-            if h.kind != Kind::Beacon || h.sender == self.me {
-                continue;
-            }
-            let Ok(beacon) = bincode::deserialize::<Beacon>(payload) else {
-                continue;
-            };
+        next
+    }
+
+    fn handle_discovery(&mut self, from: SocketAddr, data: &[u8]) {
+        let Some((h, payload)) = packet::decode(data) else {
+            return;
+        };
+        if h.kind != Kind::Beacon || h.sender == self.me {
+            return;
+        }
+        if let Ok(beacon) = bincode::deserialize::<Beacon>(payload) {
             self.learn(h.sender, from.ip(), beacon);
         }
     }
 
-    /// Adds every endpoint in a beacon that one of our links can reach.
     fn learn(&mut self, id: PeerId, from: IpAddr, beacon: Beacon) {
         let same_host = match from {
             IpAddr::V4(ip) => ip.is_loopback() || self.links.iter().any(|l| l.ip == ip),
@@ -356,7 +463,7 @@ impl Mesh {
         }
     }
 
-    fn handle(&mut self, link: usize, from: SocketAddr, data: &[u8]) {
+    fn handle(&mut self, link: usize, from: SocketAddr, data: &[u8], at: Instant) {
         let Some((h, payload)) = packet::decode(data) else {
             return;
         };
@@ -370,15 +477,15 @@ impl Mesh {
             }
             return;
         }
-        let now_us = self.micros();
+        let now_us = at.duration_since(self.epoch).as_micros() as u64;
         let peer = self
             .peers
             .entry(h.sender)
             .or_insert_with(|| Peer::new(h.sender));
-        peer.last_seen = Instant::now();
+        peer.last_seen = at;
         let pi = {
             let path = peer.path_mut(link, from);
-            path.last_rx = Instant::now();
+            path.last_rx = at;
             peer.paths
                 .iter()
                 .position(|p| p.link == link && p.addr == from)
@@ -443,7 +550,7 @@ impl Mesh {
     }
 
     fn send_pings(&mut self) {
-        let now_us = self.micros();
+        let now_us = self.epoch.elapsed().as_micros() as u64;
         let mut buf = Vec::with_capacity(32);
         packet::encode(&mut buf, Kind::Ping, self.me, 0, &[&now_us.to_le_bytes()]);
         for peer in self.peers.values_mut() {
