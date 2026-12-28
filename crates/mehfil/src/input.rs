@@ -6,9 +6,51 @@ use mehfil_abi::{Input, buttons};
 /// World units from the player that a fully pushed right stick aims at.
 const STICK_AIM_DISTANCE: f32 = 300.0;
 
+/// Touch layout, in logical pixels. A touch's start position is its stick's
+/// centre, so the sticks appear wherever the thumbs land.
+pub const STICK_RADIUS: f32 = 70.0;
+pub const DASH_RADIUS: f32 = 52.0;
+pub const DASH_MARGIN: f32 = 96.0;
+/// Touches that start this close to the top are for the on-screen buttons.
+pub const BUTTON_BAND: f32 = 110.0;
+/// The right stick fires once pushed this far.
+const FIRE_DEADZONE: f32 = 18.0;
+
+pub fn dash_button(window: &Window) -> Vec2 {
+    Vec2::new(window.width() - DASH_MARGIN, window.height() - DASH_MARGIN)
+}
+
+/// What each active touch is doing.
+#[derive(Clone, Copy)]
+pub enum TouchRole {
+    Move { origin: Vec2, at: Vec2 },
+    Aim { origin: Vec2, at: Vec2 },
+    Dash,
+}
+
+pub fn touch_roles(touches: &Touches, window: &Window) -> Vec<TouchRole> {
+    let dash = dash_button(window);
+    touches
+        .iter()
+        .filter(|t| t.start_position().y > BUTTON_BAND)
+        .map(|t| {
+            let (origin, at) = (t.start_position(), t.position());
+            if origin.distance(dash) <= DASH_RADIUS * 1.3 {
+                TouchRole::Dash
+            } else if origin.x < window.width() / 2.0 {
+                TouchRole::Move { origin, at }
+            } else {
+                TouchRole::Aim { origin, at }
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn gather(
     keys: &ButtonInput<KeyCode>,
     mouse: &ButtonInput<MouseButton>,
+    touches: &Touches,
     window: Option<&Window>,
     gamepads: &Query<&Gamepad>,
     cam_height: f32,
@@ -57,6 +99,38 @@ pub fn gather(
         dash |= pad.pressed(GamepadButton::LeftTrigger2)
             || pad.pressed(GamepadButton::LeftTrigger)
             || pad.pressed(GamepadButton::South);
+    }
+
+    // Touch: twin virtual sticks. While any finger is down, touch decides
+    // everything (Android may also mirror touches as mouse events).
+    if let Some(w) = window {
+        let roles = touch_roles(touches, w);
+        if !roles.is_empty() {
+            mv = Vec2::ZERO;
+            fire = false;
+            let mut aimed = false;
+            for role in roles {
+                match role {
+                    TouchRole::Move { origin, at } => {
+                        let d = at - origin;
+                        mv = Vec2::new(d.x, -d.y) / STICK_RADIUS;
+                    }
+                    TouchRole::Aim { origin, at } => {
+                        let d = at - origin;
+                        if d.length() > 4.0 {
+                            aim = Vec2::new(d.x, -d.y).normalize() * STICK_AIM_DISTANCE;
+                            aimed = true;
+                        }
+                        fire = d.length() > FIRE_DEADZONE;
+                    }
+                    TouchRole::Dash => dash = true,
+                }
+            }
+            if !aimed && mv.length() > 0.1 {
+                // Face where you walk when only the left stick is used.
+                aim = mv.normalize() * STICK_AIM_DISTANCE;
+            }
+        }
     }
 
     pack(mv, aim, fire, dash)

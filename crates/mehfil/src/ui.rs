@@ -22,6 +22,10 @@ fn c32(c: u32) -> Color32 {
 pub fn setup_style() {}
 
 fn apply_style(ctx: &egui::Context) {
+    // A tap is a press and a release. On a slow frame (a weak phone, a big
+    // horde spawning) the release can arrive well after egui's default 0.8 s
+    // limit and the tap would be lost. Nothing here uses long-press.
+    ctx.options_mut(|o| o.input_options.max_click_duration = 3.0);
     let mut style = (*ctx.global_style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = PANEL;
@@ -51,6 +55,7 @@ pub fn ui_system(
     mut contexts: EguiContexts,
     mut p: NonSendMut<Platform>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    touches: Res<Touches>,
     mut styled: Local<bool>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -65,6 +70,10 @@ pub fn ui_system(
         Screen::Playing => {
             if let Ok(w) = windows.single() {
                 hud(ctx, p, w);
+                if p.touch_seen {
+                    touch_overlay(ctx, w, &touches);
+                    touch_buttons(ctx, p);
+                }
             }
         }
     }
@@ -134,7 +143,7 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
                         .iter()
                         .map(|l| format!("{} {}", l.name, l.ip))
                         .collect();
-                    ui.label(RichText::new("● Networking on").color(OUTLINE_TEAM_C));
+                    ui.label(RichText::new("Networking on").color(OUTLINE_TEAM_C));
                     ui.label(RichText::new(links.join("  ·  ")).color(MUTED).small());
                 }
                 (None, Some(e)) => {
@@ -145,8 +154,7 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
                 }
                 (None, None) => {
                     ui.label(
-                        RichText::new("○ Networking off: this game did not ask for it")
-                            .color(MUTED),
+                        RichText::new("Networking off: this game did not ask for it").color(MUTED),
                     );
                 }
             }
@@ -210,100 +218,106 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
         });
 
     egui::CentralPanel::default().show(&mut root, |ui| {
-        let Some(ext) = p.ext().cloned() else { return };
-        ui.add_space(20.0);
-        ui.label(
-            RichText::new(&ext.manifest.game.name)
-                .size(34.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-        ui.label(RichText::new(&ext.manifest.game.description).color(MUTED));
-        ui.add_space(14.0);
-
-        ui.horizontal(|ui| {
-            chip(ui, OUTLINE_SELF, "You");
-            chip(ui, OUTLINE_TEAM, "Teammates");
-            chip(ui, OUTLINE_ENEMY, "Enemies");
-        });
-        ui.add_space(14.0);
-
-        mode_picker(ui, p, &ext);
-
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("▶  Play solo").size(17.0))
-                        .fill(ACCENT.linear_multiply(0.7)),
-                )
-                .clicked()
-            {
-                p.play_solo();
-            }
-            if ext.multiplayer().is_some()
-                && p.mesh.is_some()
-                && ui.button(RichText::new("Host a game").size(17.0)).clicked()
-            {
-                p.host();
-            }
-        });
-
-        if ext.multiplayer().is_some() {
-            ui.add_space(22.0);
-            ui.label(RichText::new("NEARBY GAMES").small().color(MUTED));
-            ui.add_space(4.0);
-            let found = p.browse();
-            if found.is_empty() {
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let Some(ext) = p.ext().cloned() else { return };
+                ui.add_space(20.0);
                 ui.label(
-                    RichText::new("Looking for games on every network this device is on…")
-                        .color(MUTED),
+                    RichText::new(&ext.manifest.game.name)
+                        .size(34.0)
+                        .strong()
+                        .color(Color32::WHITE),
                 );
-            }
-            for f in found {
-                egui::Frame::new()
-                    .fill(CARD)
-                    .corner_radius(8.0)
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width().min(560.0));
-                        ui.horizontal(|ui| {
-                            let mode = ext
-                                .mode(f.advert.mode)
-                                .map(|m| m.name.clone())
-                                .unwrap_or_default();
-                            ui.label(RichText::new(format!("{}'s game", f.host_name)).strong());
-                            ui.label(
-                                RichText::new(format!(
-                                    "{mode} · {}/{} players · {}",
-                                    f.advert.players,
-                                    f.advert.max_players,
-                                    f.rtt_ms.map(|r| format!("{r:.1} ms")).unwrap_or("…".into())
-                                ))
-                                .color(MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Join").clicked() {
-                                        p.join(&f);
-                                    }
-                                },
-                            );
-                        });
-                    });
-            }
-        }
+                ui.label(RichText::new(&ext.manifest.game.description).color(MUTED));
+                ui.add_space(14.0);
 
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(
-                RichText::new(
-                    "WASD move · mouse aim · click fire · Space dash · F3 network · Esc leave",
-                )
-                .small()
-                .color(MUTED),
-            );
-        });
+                ui.horizontal(|ui| {
+                    chip(ui, OUTLINE_SELF, "You");
+                    chip(ui, OUTLINE_TEAM, "Teammates");
+                    chip(ui, OUTLINE_ENEMY, "Enemies");
+                });
+                ui.add_space(14.0);
+
+                mode_picker(ui, p, &ext);
+
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("▶  Play solo").size(17.0))
+                                .fill(ACCENT.linear_multiply(0.7)),
+                        )
+                        .clicked()
+                    {
+                        p.play_solo();
+                    }
+                    if ext.multiplayer().is_some()
+                        && p.mesh.is_some()
+                        && ui.button(RichText::new("Host a game").size(17.0)).clicked()
+                    {
+                        p.host();
+                    }
+                });
+
+                if ext.multiplayer().is_some() {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("NEARBY GAMES").small().color(MUTED));
+                    ui.add_space(4.0);
+                    let found = p.browse();
+                    if found.is_empty() {
+                        ui.label(
+                            RichText::new("Looking for games on every network this device is on…")
+                                .color(MUTED),
+                        );
+                    }
+                    for f in found {
+                        egui::Frame::new()
+                            .fill(CARD)
+                            .corner_radius(8.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().min(560.0));
+                                ui.horizontal(|ui| {
+                                    let mode = ext
+                                        .mode(f.advert.mode)
+                                        .map(|m| m.name.clone())
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!("{}'s game", f.host_name)).strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{mode} · {}/{} players · {}",
+                                            f.advert.players,
+                                            f.advert.max_players,
+                                            f.rtt_ms
+                                                .map(|r| format!("{r:.1} ms"))
+                                                .unwrap_or("…".into())
+                                        ))
+                                        .color(MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Join").clicked() {
+                                                p.join(&f);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                }
+
+                ui.add_space(24.0);
+                let help = if p.touch_seen {
+                    "Left side of the screen moves · right side aims and fires · DASH to dash"
+                } else {
+                    "WASD move · mouse aim · click fire · Space dash · F3 network · Esc leave"
+                };
+                ui.label(RichText::new(help).small().color(MUTED));
+            });
     });
 }
 
@@ -354,118 +368,123 @@ fn lobby(ctx: &egui::Context, p: &mut Platform) {
     let ext = p.ext().cloned();
     let mut root = root_ui(ctx, "lobby");
     egui::CentralPanel::default().show(&mut root, |ui| {
-        header(ui, "Lobby");
-        let Some(ext) = ext else { return };
-        let me = p.mesh.as_ref().map(|m| m.me);
-        let is_host = p.lobby.as_ref().is_some_and(|l| l.is_host());
-        let roster = p.lobby.as_ref().and_then(|l| l.roster()).cloned();
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(&ext.manifest.game.name)
-                .size(28.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-
-        match &roster {
-            None => {
-                ui.label(RichText::new("Asking the host to let you in…").color(MUTED));
-            }
-            Some(r) => {
-                let mode = ext.mode(r.mode).map(|m| m.name.clone()).unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("{mode} · {} players", r.members.len())).color(MUTED),
-                );
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                header(ui, "Lobby");
+                let Some(ext) = ext else { return };
+                let me = p.mesh.as_ref().map(|m| m.me);
+                let is_host = p.lobby.as_ref().is_some_and(|l| l.is_host());
+                let roster = p.lobby.as_ref().and_then(|l| l.roster()).cloned();
                 ui.add_space(10.0);
-                let my_team = r
-                    .members
-                    .iter()
-                    .find(|m| Some(m.peer) == me)
-                    .map(|m| m.team);
-                let team_mode = r.mode == 1;
-                for (i, m) in r.members.iter().enumerate() {
-                    let color = if Some(m.peer) == me {
-                        OUTLINE_SELF
-                    } else if !team_mode || Some(m.team) == my_team {
-                        OUTLINE_TEAM
-                    } else {
-                        OUTLINE_ENEMY
-                    };
-                    let rtt = p
-                        .mesh
-                        .as_ref()
-                        .and_then(|mesh| mesh.view().peer(m.peer).and_then(|pe| pe.rtt_ms()));
-                    egui::Frame::new()
-                        .fill(CARD)
-                        .corner_radius(8.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_width(420.0);
-                            ui.horizontal(|ui| {
-                                chip(ui, color, "");
-                                ui.label(RichText::new(&m.name).strong());
-                                if i == 0 {
-                                    ui.label(RichText::new("host").small().color(ACCENT));
-                                }
-                                if team_mode {
-                                    ui.label(
-                                        RichText::new(format!("team {}", m.team + 1))
-                                            .small()
-                                            .color(MUTED),
-                                    );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let t = if Some(m.peer) == me {
-                                            "you".to_owned()
-                                        } else {
-                                            rtt.map(|r| format!("{r:.1} ms")).unwrap_or("…".into())
-                                        };
-                                        ui.label(RichText::new(t).color(MUTED));
-                                    },
-                                );
-                            });
-                        });
-                }
-            }
-        }
+                ui.label(
+                    RichText::new(&ext.manifest.game.name)
+                        .size(28.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
 
-        ui.add_space(16.0);
-        if is_host {
-            let before = (p.mode, p.param);
-            mode_picker(ui, p, &ext);
-            if (p.mode, p.param) != before {
-                let (mode, param) = (p.mode, p.param);
-                if let Some(l) = &mut p.lobby {
-                    l.configure(mode, param);
-                }
-            }
-            ui.add_space(12.0);
-        }
-        ui.horizontal(|ui| {
-            if is_host {
-                let min = ext.multiplayer().map(|m| m.min_players).unwrap_or(1) as usize;
-                let ready = roster.as_ref().is_some_and(|r| r.members.len() >= min);
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(RichText::new("▶  Start").size(17.0))
-                            .fill(ACCENT.linear_multiply(0.7)),
-                    )
-                    .clicked()
-                {
-                    if let Some(l) = &mut p.lobby {
-                        l.start();
+                match &roster {
+                    None => {
+                        ui.label(RichText::new("Asking the host to let you in…").color(MUTED));
+                    }
+                    Some(r) => {
+                        let mode = ext.mode(r.mode).map(|m| m.name.clone()).unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("{mode} · {} players", r.members.len()))
+                                .color(MUTED),
+                        );
+                        ui.add_space(10.0);
+                        let my_team = r
+                            .members
+                            .iter()
+                            .find(|m| Some(m.peer) == me)
+                            .map(|m| m.team);
+                        let team_mode = r.mode == 1;
+                        for (i, m) in r.members.iter().enumerate() {
+                            let color = if Some(m.peer) == me {
+                                OUTLINE_SELF
+                            } else if !team_mode || Some(m.team) == my_team {
+                                OUTLINE_TEAM
+                            } else {
+                                OUTLINE_ENEMY
+                            };
+                            let rtt = p.mesh.as_ref().and_then(|mesh| {
+                                mesh.view().peer(m.peer).and_then(|pe| pe.rtt_ms())
+                            });
+                            egui::Frame::new()
+                                .fill(CARD)
+                                .corner_radius(8.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(420.0);
+                                    ui.horizontal(|ui| {
+                                        chip(ui, color, "");
+                                        ui.label(RichText::new(&m.name).strong());
+                                        if i == 0 {
+                                            ui.label(RichText::new("host").small().color(ACCENT));
+                                        }
+                                        if team_mode {
+                                            ui.label(
+                                                RichText::new(format!("team {}", m.team + 1))
+                                                    .small()
+                                                    .color(MUTED),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let t = if Some(m.peer) == me {
+                                                    "you".to_owned()
+                                                } else {
+                                                    rtt.map(|r| format!("{r:.1} ms"))
+                                                        .unwrap_or("…".into())
+                                                };
+                                                ui.label(RichText::new(t).color(MUTED));
+                                            },
+                                        );
+                                    });
+                                });
+                        }
                     }
                 }
-            } else if roster.is_some() {
-                ui.label(RichText::new("Waiting for the host to start…").color(MUTED));
-            }
-            if ui.button("Leave").clicked() {
-                p.leave();
-            }
-        });
+
+                ui.add_space(16.0);
+                if is_host {
+                    let before = (p.mode, p.param);
+                    mode_picker(ui, p, &ext);
+                    if (p.mode, p.param) != before {
+                        let (mode, param) = (p.mode, p.param);
+                        if let Some(l) = &mut p.lobby {
+                            l.configure(mode, param);
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+                ui.horizontal(|ui| {
+                    if is_host {
+                        let min = ext.multiplayer().map(|m| m.min_players).unwrap_or(1) as usize;
+                        let ready = roster.as_ref().is_some_and(|r| r.members.len() >= min);
+                        if ui
+                            .add_enabled(
+                                ready,
+                                egui::Button::new(RichText::new("▶  Start").size(17.0))
+                                    .fill(ACCENT.linear_multiply(0.7)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(l) = &mut p.lobby {
+                                l.start();
+                            }
+                        }
+                    } else if roster.is_some() {
+                        ui.label(RichText::new("Waiting for the host to start…").color(MUTED));
+                    }
+                    if ui.button("Leave").clicked() {
+                        p.leave();
+                    }
+                });
+            });
     });
 }
 
@@ -506,10 +525,12 @@ fn hud(ctx: &egui::Context, p: &mut Platform, window: &Window) {
             c32(t.color),
         );
     }
-    let status = if sim.stats.status.is_empty() {
-        "F3 network · Esc leave".to_owned()
-    } else {
+    let status = if !sim.stats.status.is_empty() {
         sim.stats.status.clone()
+    } else if p.touch_seen {
+        String::new()
+    } else {
+        "F3 network · Esc leave".to_owned()
     };
     painter.text(
         egui::pos2(w_px / 2.0, h_px - 12.0),
@@ -518,6 +539,71 @@ fn hud(ctx: &egui::Context, p: &mut Platform, window: &Window) {
         FontId::proportional(13.0),
         MUTED,
     );
+}
+
+/// Buttons for what a keyboard does on desktop: leave, network stats.
+fn touch_buttons(ctx: &egui::Context, p: &mut Platform) {
+    egui::Area::new(egui::Id::new("touch-buttons"))
+        .anchor(Align2::LEFT_TOP, [16.0, 56.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Leave").clicked() {
+                    p.leave();
+                }
+                if ui.selectable_label(p.show_net, "Network").clicked() {
+                    p.show_net = !p.show_net;
+                }
+            });
+        });
+}
+
+/// The virtual sticks and dash button.
+fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches) {
+    use crate::input::{DASH_RADIUS, STICK_RADIUS, TouchRole, dash_button, touch_roles};
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("touch"),
+    ));
+    let ring = Color32::from_rgba_unmultiplied(255, 255, 255, 50);
+    let knob = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
+    let roles = touch_roles(touches, window);
+    let dash_down = roles.iter().any(|r| matches!(r, TouchRole::Dash));
+    let d = dash_button(window);
+    painter.circle(
+        egui::pos2(d.x, d.y),
+        DASH_RADIUS,
+        if dash_down {
+            knob
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 25)
+        },
+        Stroke::new(2.0, ring),
+    );
+    painter.text(
+        egui::pos2(d.x, d.y),
+        Align2::CENTER_CENTER,
+        "DASH",
+        FontId::proportional(15.0),
+        knob,
+    );
+    for role in roles {
+        let (origin, at, color) = match role {
+            TouchRole::Move { origin, at } => (origin, at, c32(OUTLINE_SELF)),
+            TouchRole::Aim { origin, at } => (origin, at, c32(OUTLINE_ENEMY)),
+            TouchRole::Dash => continue,
+        };
+        let off = (at - origin).clamp_length_max(STICK_RADIUS);
+        painter.circle_stroke(
+            egui::pos2(origin.x, origin.y),
+            STICK_RADIUS,
+            Stroke::new(2.0, ring),
+        );
+        painter.circle_filled(
+            egui::pos2(origin.x + off.x, origin.y + off.y),
+            26.0,
+            color.linear_multiply(0.5),
+        );
+    }
 }
 
 fn net_window(ctx: &egui::Context, p: &mut Platform) {

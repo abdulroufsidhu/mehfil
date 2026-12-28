@@ -1,0 +1,18 @@
+[package]
+name = "mehfil-android"
+description = "Android entry point for Mehfil (NativeActivity)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mehfil = { path = "../mehfil", features = ["builtin"] }
+bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"

@@ -1,5 +1,8 @@
-//! Build helper: `cargo xtask dist` compiles every extension to WebAssembly
-//! and lays it out under `dist/extensions/<id>/`, where the platform finds it.
+//! Build helper.
+//!
+//! * `cargo xtask dist`: compiles every extension to WebAssembly and lays it
+//!   out under `dist/extensions/<id>/`, where the platform finds it.
+//! * `cargo xtask apk`: builds a signed release APK (arm64) into `dist/`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -8,8 +11,12 @@ fn main() {
     let task = std::env::args().nth(1).unwrap_or_default();
     match task.as_str() {
         "dist" | "ext" => dist(),
+        "apk" => {
+            dist();
+            apk();
+        }
         _ => {
-            eprintln!("usage: cargo xtask dist");
+            eprintln!("usage: cargo xtask dist|apk");
             exit(2);
         }
     }
@@ -24,7 +31,7 @@ fn root() -> PathBuf {
 
 fn dist() {
     let root = root();
-    let cargo = wasm_cargo();
+    let cargo = cargo_for("wasm32-unknown-unknown");
     for entry in std::fs::read_dir(root.join("extensions")).expect("extensions/") {
         let dir = entry.unwrap().path();
         let manifest = dir.join("manifest.toml");
@@ -69,26 +76,21 @@ fn dist() {
     }
 }
 
-/// A cargo that can build for wasm32. The cargo running us may be a system
+/// A cargo that can build for `target`. The cargo running us may be a system
 /// toolchain without that target (e.g. Arch's `rust` package), in which case
 /// rustup's cargo is used: it honours `rust-toolchain.toml` and installs the
-/// target listed there.
-fn wasm_cargo() -> PathBuf {
+/// targets listed there.
+fn cargo_for(target: &str) -> PathBuf {
     let current = PathBuf::from(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let has_wasm = Command::new(&rustc)
-        .args([
-            "--print",
-            "target-libdir",
-            "--target",
-            "wasm32-unknown-unknown",
-        ])
+    let has_target = Command::new(&rustc)
+        .args(["--print", "target-libdir", "--target", target])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
         .is_some_and(|dir| std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()));
-    if has_wasm {
+    if has_target {
         return current;
     }
     let home = std::env::var_os("CARGO_HOME")
@@ -97,7 +99,7 @@ fn wasm_cargo() -> PathBuf {
     if let Some(rustup_cargo) = home.map(|h| h.join("bin/cargo")) {
         if rustup_cargo.exists() && rustup_cargo != current {
             eprintln!(
-                "xtask: {} has no wasm32 target, using rustup's {}",
+                "xtask: {} has no {target} target, using rustup's {}",
                 current.display(),
                 rustup_cargo.display()
             );
@@ -105,10 +107,265 @@ fn wasm_cargo() -> PathBuf {
         }
     }
     eprintln!(
-        "xtask: this Rust toolchain cannot build for wasm32-unknown-unknown.\n\
-         Install rustup (https://rustup.rs), or on Arch: sudo pacman -S rust-wasm"
+        "xtask: this Rust toolchain cannot build for {target}.\n\
+         Install rustup (https://rustup.rs) and run `rustup target add {target}`."
     );
     exit(1);
+}
+
+// ------------------------------------------------------------------ android
+
+const ANDROID_TARGET: &str = "aarch64-linux-android";
+const ANDROID_ABI: &str = "arm64-v8a";
+const MIN_SDK: u32 = 26;
+const TARGET_SDK: u32 = 36;
+
+fn run(cmd: &mut Command) {
+    let shown = format!("{cmd:?}");
+    let status = cmd.status().unwrap_or_else(|e| {
+        eprintln!("xtask: cannot run {shown}: {e}");
+        exit(1)
+    });
+    if !status.success() {
+        eprintln!("xtask: failed: {shown}");
+        exit(1);
+    }
+}
+
+fn newest_subdir(dir: &Path) -> Option<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    v.sort();
+    v.pop()
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+}
+
+fn android_sdk() -> PathBuf {
+    let sdk = std::env::var_os("ANDROID_HOME")
+        .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("Android/Sdk"));
+    if !sdk.join("platforms").is_dir() {
+        eprintln!(
+            "xtask: Android SDK not found at {} (set ANDROID_HOME)",
+            sdk.display()
+        );
+        exit(1);
+    }
+    sdk
+}
+
+fn host_tag() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+/// Release signing key: `MEHFIL_KEYSTORE` / `MEHFIL_KEYSTORE_PASS`, or a key
+/// generated once in ~/.android. Keep it safe: Android only installs updates
+/// signed with the same key.
+fn keystore() -> (PathBuf, String) {
+    if let (Some(ks), Some(pass)) = (
+        std::env::var_os("MEHFIL_KEYSTORE"),
+        std::env::var("MEHFIL_KEYSTORE_PASS").ok(),
+    ) {
+        return (PathBuf::from(ks), pass);
+    }
+    let dir = home().join(".android");
+    let ks = dir.join("mehfil-release.jks");
+    let pass_file = dir.join("mehfil-release.password");
+    if ks.exists() && pass_file.exists() {
+        return (
+            ks,
+            std::fs::read_to_string(&pass_file)
+                .unwrap()
+                .trim()
+                .to_owned(),
+        );
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bytes = [0u8; 18];
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    let pass: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    run(Command::new("keytool").args([
+        "-genkeypair",
+        "-keystore",
+        ks.to_str().unwrap(),
+        "-alias",
+        "mehfil",
+        "-keyalg",
+        "RSA",
+        "-keysize",
+        "4096",
+        "-validity",
+        "10000",
+        "-storepass",
+        &pass,
+        "-keypass",
+        &pass,
+        "-dname",
+        "CN=Mehfil",
+    ]));
+    std::fs::write(&pass_file, &pass).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&pass_file, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&ks, std::fs::Permissions::from_mode(0o600));
+    }
+    eprintln!("xtask: created release key {} (back it up!)", ks.display());
+    (ks, pass)
+}
+
+fn apk() {
+    let root = root();
+    let sdk = android_sdk();
+    let ndk = std::env::var_os("ANDROID_NDK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| newest_subdir(&sdk.join("ndk")))
+        .unwrap_or_else(|| {
+            eprintln!("xtask: no NDK; install one with: sdkmanager --install 'ndk;29.0.14206865'");
+            exit(1)
+        });
+    let build_tools = newest_subdir(&sdk.join("build-tools")).expect("no Android build-tools");
+    let platform = newest_subdir(&sdk.join("platforms")).expect("no Android platform");
+    let bin = ndk
+        .join("toolchains/llvm/prebuilt")
+        .join(host_tag())
+        .join("bin");
+    let clang = bin.join(format!("{ANDROID_TARGET}{MIN_SDK}-clang"));
+    let env_target = ANDROID_TARGET.replace('-', "_");
+
+    // 1. The native library.
+    let cargo = cargo_for(ANDROID_TARGET);
+    run(Command::new(&cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "--release",
+            "--target",
+            ANDROID_TARGET,
+            "-p",
+            "mehfil-android",
+        ])
+        .env(
+            format!("CARGO_TARGET_{}_LINKER", env_target.to_uppercase()),
+            &clang,
+        )
+        .env(format!("CC_{env_target}"), &clang)
+        .env(
+            format!("CXX_{env_target}"),
+            bin.join(format!("{ANDROID_TARGET}{MIN_SDK}-clang++")),
+        )
+        .env(format!("AR_{env_target}"), bin.join("llvm-ar"))
+        .env("ANDROID_NDK_HOME", &ndk)
+        .env("ANDROID_NDK_ROOT", &ndk));
+    let so = root
+        .join("target")
+        .join(ANDROID_TARGET)
+        .join("release/libmehfil_android.so");
+
+    // 2. Resources, manifest and the library into an APK.
+    let version = field(
+        &std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+        "version",
+    );
+    let nums: Vec<u32> = version.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+    let version_code = nums.first().unwrap_or(&0) * 10_000
+        + nums.get(1).unwrap_or(&0) * 100
+        + nums.get(2).unwrap_or(&0);
+    let android = root.join("crates/mehfil-android");
+    let work = root.join("target/apk");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join(format!("lib/{ANDROID_ABI}"))).unwrap();
+    std::fs::copy(
+        &so,
+        work.join(format!("lib/{ANDROID_ABI}/libmehfil_android.so")),
+    )
+    .unwrap();
+
+    let aapt2 = build_tools.join("aapt2");
+    run(Command::new(&aapt2)
+        .args(["compile", "--dir"])
+        .arg(android.join("res"))
+        .arg("-o")
+        .arg(work.join("res.zip")));
+    let unsigned = work.join("unsigned.apk");
+    run(Command::new(&aapt2)
+        .arg("link")
+        .arg("-o")
+        .arg(&unsigned)
+        .arg("--manifest")
+        .arg(android.join("AndroidManifest.xml"))
+        .arg("-I")
+        .arg(platform.join("android.jar"))
+        .args([
+            "--min-sdk-version",
+            &MIN_SDK.to_string(),
+            "--target-sdk-version",
+            &TARGET_SDK.to_string(),
+        ])
+        .args([
+            "--version-code",
+            &version_code.to_string(),
+            "--version-name",
+            &version,
+        ])
+        .arg(work.join("res.zip")));
+    run(Command::new("zip")
+        .current_dir(&work)
+        .args(["-q", "-r"])
+        .arg(&unsigned)
+        .arg("lib"));
+
+    // 3. Align and sign.
+    let aligned = work.join("aligned.apk");
+    run(Command::new(build_tools.join("zipalign"))
+        .args(["-f", "-p", "4"])
+        .arg(&unsigned)
+        .arg(&aligned));
+    let (ks, pass) = keystore();
+    let out = root
+        .join("dist")
+        .join(format!("mehfil-{version}-{ANDROID_ABI}.apk"));
+    run(Command::new(build_tools.join("apksigner"))
+        .args(["sign", "--ks"])
+        .arg(&ks)
+        .args([
+            "--ks-key-alias",
+            "mehfil",
+            "--ks-pass",
+            &format!("pass:{pass}"),
+            "--key-pass",
+            &format!("pass:{pass}"),
+        ])
+        .arg("--out")
+        .arg(&out)
+        .arg(&aligned));
+    run(Command::new(build_tools.join("apksigner"))
+        .args(["verify"])
+        .arg(&out));
+    let size = std::fs::metadata(&out).unwrap().len();
+    println!(
+        "built {} ({:.1} MiB)",
+        out.display(),
+        size as f64 / (1024.0 * 1024.0)
+    );
 }
 
 fn field_opt(text: &str, key: &str) -> Option<String> {

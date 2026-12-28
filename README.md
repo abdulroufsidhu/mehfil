@@ -56,6 +56,32 @@ cargo run --release -- --name Host --host 2 &
 cargo run --release -- --name Guest --join
 ```
 
+### Android
+
+Needs the Android SDK (`ANDROID_HOME`, default `~/Android/Sdk`) with an NDK,
+build-tools and a platform installed, plus a JDK for signing.
+
+```sh
+cargo xtask apk           # -> dist/mehfil-<version>-arm64-v8a.apk
+adb install -r dist/mehfil-*-arm64-v8a.apk
+```
+
+The APK is a NativeActivity (no Java/Gradle). The shooter is compiled into it,
+so it's pre-installed. The first run creates a release signing key at
+`~/.android/mehfil-release.jks` (password in `mehfil-release.password`); back
+both up, because Android only accepts updates signed with the same key. Set
+`MEHFIL_KEYSTORE` and `MEHFIL_KEYSTORE_PASS` to use your own key instead.
+
+Touch controls: drag on the left half to move, on the right half to aim and
+fire, and hold the DASH button to dash. Leave and Network buttons sit at the
+top left; the Back button also leaves a match or lobby. The app holds a Wi-Fi
+multicast lock, because Android otherwise drops the beacons nearby devices use
+to find each other.
+
+winit cannot rebuild its event loop in a running process, so when Android
+finishes the activity (rather than just backgrounding it) the app ends its
+process, and the next launch starts fresh.
+
 ### Firewall
 
 Mehfil uses UDP ports 47777 (discovery) and 47778–47800 (game traffic).
@@ -82,4 +108,4 @@ same check headless.
 
 Phase 1 (this): platform core, extension loader with capabilities, the
 shooter (horde, team deathmatch, swarm stress test), LAN multipath with
-rollback, on Linux. Next: Android, then iOS and web clients, then BLE.
+rollback, on Linux and Android (arm64). Next: iOS and web clients, then BLE.

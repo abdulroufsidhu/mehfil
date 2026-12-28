@@ -3766,6 +3766,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mehfil-android"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "jni 0.21.1",
+ "mehfil",
+ "ndk-context",
+]
+
+[[package]]
 name = "mehfil-net"
 version = "0.1.0"
 dependencies = [

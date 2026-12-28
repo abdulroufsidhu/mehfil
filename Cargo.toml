@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mehfil-abi", "crates/mehfil-net", "crates/mehfil", "extensions/shooter", "xtask"]
+members = ["crates/mehfil-abi", "crates/mehfil-net", "crates/mehfil", "crates/mehfil-android", "extensions/shooter", "xtask"]
 default-members = ["crates/mehfil"]
 
 [workspace.package]

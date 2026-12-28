@@ -65,35 +65,36 @@ pub struct Mode {
     pub param_choices: Vec<u32>,
 }
 
+/// Where an extension's files live.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// An installed extension folder.
+    Dir(PathBuf),
+    /// Compiled into the platform: the pre-installed games.
+    Embedded { wasm: &'static [u8] },
+}
+
 #[derive(Clone, Debug)]
 pub struct Extension {
     pub manifest: Manifest,
-    pub dir: PathBuf,
+    pub source: Source,
 }
 
 impl Extension {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(dir.join("manifest.toml"))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        let manifest: Manifest =
-            toml::from_str(&text).map_err(|e| format!("{}: bad manifest: {e}", dir.display()))?;
-        if manifest.game.abi != mehfil_abi::ABI_VERSION {
-            return Err(format!(
-                "{}: needs platform ABI {}, this platform has {}",
-                manifest.game.id,
-                manifest.game.abi,
-                mehfil_abi::ABI_VERSION
-            ));
-        }
-        if let Some(mp) = &manifest.capabilities.multiplayer {
-            if mp.max_players as usize > mehfil_abi::MAX_PLAYERS || mp.max_players < mp.min_players
-            {
-                return Err(format!("{}: invalid player counts", manifest.game.id));
-            }
-        }
+        let manifest = parse_manifest(&text).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self {
             manifest,
-            dir: dir.to_owned(),
+            source: Source::Dir(dir.to_owned()),
+        })
+    }
+
+    pub fn embedded(manifest: &str, wasm: &'static [u8]) -> Result<Self, String> {
+        Ok(Self {
+            manifest: parse_manifest(manifest)?,
+            source: Source::Embedded { wasm },
         })
     }
 
@@ -102,8 +103,13 @@ impl Extension {
     }
 
     pub fn wasm(&self) -> Result<Vec<u8>, String> {
-        let path = self.dir.join(&self.manifest.game.entry);
-        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+        match &self.source {
+            Source::Dir(dir) => {
+                let path = dir.join(&self.manifest.game.entry);
+                std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Source::Embedded { wasm } => Ok(wasm.to_vec()),
+        }
     }
 
     pub fn multiplayer(&self) -> Option<&Multiplayer> {
@@ -113,6 +119,50 @@ impl Extension {
     pub fn mode(&self, id: u32) -> Option<&Mode> {
         self.manifest.modes.iter().find(|m| m.id == id)
     }
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest, String> {
+    let manifest: Manifest = toml::from_str(text).map_err(|e| format!("bad manifest: {e}"))?;
+    if manifest.game.abi != mehfil_abi::ABI_VERSION {
+        return Err(format!(
+            "{}: needs platform ABI {}, this platform has {}",
+            manifest.game.id,
+            manifest.game.abi,
+            mehfil_abi::ABI_VERSION
+        ));
+    }
+    if let Some(mp) = &manifest.capabilities.multiplayer {
+        if mp.max_players as usize > mehfil_abi::MAX_PLAYERS || mp.max_players < mp.min_players {
+            return Err(format!("{}: invalid player counts", manifest.game.id));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Games compiled into the platform (feature `builtin`, after `cargo xtask dist`).
+fn builtin() -> Vec<Extension> {
+    #[cfg(feature = "builtin")]
+    {
+        macro_rules! dist {
+            ($id:literal, $file:literal) => {
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../dist/extensions/",
+                    $id,
+                    "/",
+                    $file
+                )
+            };
+        }
+        match Extension::embedded(
+            include_str!(dist!("mehfil.shooter", "manifest.toml")),
+            include_bytes!(dist!("mehfil.shooter", "game.wasm")),
+        ) {
+            Ok(e) => return vec![e],
+            Err(e) => eprintln!("mehfil: built-in shooter: {e}"),
+        }
+    }
+    Vec::new()
 }
 
 /// Folders searched for extensions, in priority order.
@@ -166,6 +216,12 @@ pub fn discover() -> (Vec<Extension>, Vec<String>) {
                 Ok(_) => {}
                 Err(e) => errors.push(e),
             }
+        }
+    }
+    // Installed copies (e.g. a newer version) take precedence over built-ins.
+    for ext in builtin() {
+        if !found.iter().any(|e| e.id() == ext.id()) {
+            found.push(ext);
         }
     }
     (found, errors)
