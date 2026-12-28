@@ -1,0 +1,12 @@
+[package]
+name = "mehfil-shooter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libm = "0.2.16"
+mehfil-abi = { version = "0.1.0", path = "../../crates/mehfil-abi" }
+
+[lib]
+crate-type = ["cdylib"]

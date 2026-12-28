@@ -1,0 +1,20 @@
+[package]
+name = "mehfil"
+description = "Mehfil: a local-multiplayer game platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mehfil-abi = { workspace = true, features = ["serde"] }
+mehfil-net.workspace = true
+ggrs.workspace = true
+serde.workspace = true
+wasmi = { workspace = true, default-features = false, features = ["std", "validate", "deterministic", "auto-dispatch"] }
+bytemuck = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+bevy = { version = "0.20.1", default-features = false, features = [
+    "2d",
+    "ui",
+] }
+bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts"] }

@@ -1,0 +1,172 @@
+//! Finding and describing installed games (extensions).
+//!
+//! An extension is a folder holding `manifest.toml`, the game's WebAssembly
+//! module and any assets. The game pre-installed with the platform is just
+//! the first such folder.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Manifest {
+    pub game: GameInfo,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+    #[serde(default)]
+    pub modes: Vec<Mode>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct GameInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub abi: u32,
+    #[serde(default = "default_entry")]
+    pub entry: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_entry() -> String {
+    "game.wasm".into()
+}
+
+/// What a game asks the platform for. Anything not asked for is not provided:
+/// a game without `multiplayer` never gets the networking functions at all.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Capabilities {
+    pub multiplayer: Option<Multiplayer>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Multiplayer {
+    #[serde(default = "one")]
+    pub min_players: u8,
+    pub max_players: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Mode {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Name of the mode's single tunable number, if it has one.
+    pub param_name: Option<String>,
+    #[serde(default)]
+    pub param_default: u32,
+    #[serde(default)]
+    pub param_choices: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Extension {
+    pub manifest: Manifest,
+    pub dir: PathBuf,
+}
+
+impl Extension {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(dir.join("manifest.toml"))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let manifest: Manifest =
+            toml::from_str(&text).map_err(|e| format!("{}: bad manifest: {e}", dir.display()))?;
+        if manifest.game.abi != mehfil_abi::ABI_VERSION {
+            return Err(format!(
+                "{}: needs platform ABI {}, this platform has {}",
+                manifest.game.id,
+                manifest.game.abi,
+                mehfil_abi::ABI_VERSION
+            ));
+        }
+        if let Some(mp) = &manifest.capabilities.multiplayer {
+            if mp.max_players as usize > mehfil_abi::MAX_PLAYERS || mp.max_players < mp.min_players
+            {
+                return Err(format!("{}: invalid player counts", manifest.game.id));
+            }
+        }
+        Ok(Self {
+            manifest,
+            dir: dir.to_owned(),
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.manifest.game.id
+    }
+
+    pub fn wasm(&self) -> Result<Vec<u8>, String> {
+        let path = self.dir.join(&self.manifest.game.entry);
+        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn multiplayer(&self) -> Option<&Multiplayer> {
+        self.manifest.capabilities.multiplayer.as_ref()
+    }
+
+    pub fn mode(&self, id: u32) -> Option<&Mode> {
+        self.manifest.modes.iter().find(|m| m.id == id)
+    }
+}
+
+/// Folders searched for extensions, in priority order.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = std::env::var("MEHFIL_EXTENSIONS") {
+        dirs.extend(std::env::split_paths(&d));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("extensions"));
+        }
+    }
+    if let Some(data) = data_dir() {
+        dirs.push(data.join("extensions"));
+    }
+    // Development: running from the repository.
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/extensions"));
+    dirs
+}
+
+fn data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    base.map(|b| b.join("mehfil"))
+}
+
+/// Every valid extension found; the first copy of an id wins.
+pub fn discover() -> (Vec<Extension>, Vec<String>) {
+    let mut found: Vec<Extension> = Vec::new();
+    let mut errors = Vec::new();
+    for dir in search_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if !path.join("manifest.toml").exists() {
+                continue;
+            }
+            match Extension::load(&path) {
+                Ok(ext) if !found.iter().any(|e| e.id() == ext.id()) => found.push(ext),
+                Ok(_) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    (found, errors)
+}

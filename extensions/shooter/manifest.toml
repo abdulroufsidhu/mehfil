@@ -1,0 +1,34 @@
+[game]
+id = "mehfil.shooter"
+name = "Shooter"
+version = "0.1.0"
+abi = 1
+entry = "game.wasm"
+description = "Top-down twin-stick shooter. Blue is you, green your team, red the enemy."
+
+# Asking for multiplayer is what lets the platform offer hosting and joining,
+# and what gives the game access to the `mehfil_mp` functions.
+[capabilities.multiplayer]
+min_players = 1
+max_players = 8
+
+[[modes]]
+id = 0
+name = "Horde"
+description = "Everyone together against endless waves of zombies."
+param_name = "Zombies at once"
+param_default = 300
+param_choices = [100, 300, 1000, 2000, 4000]
+
+[[modes]]
+id = 1
+name = "Team deathmatch"
+description = "Two teams. Joiners alternate between them."
+
+[[modes]]
+id = 2
+name = "Swarm (stress test)"
+description = "The zombie count is held at the limit. For measuring performance."
+param_name = "Zombies at once"
+param_default = 1000
+param_choices = [500, 1000, 2000, 4000]

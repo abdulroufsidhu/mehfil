@@ -1,0 +1,13 @@
+[package]
+name = "mehfil-abi"
+description = "Shared ABI between the Mehfil platform and its game extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+serde = { workspace = true, optional = true }

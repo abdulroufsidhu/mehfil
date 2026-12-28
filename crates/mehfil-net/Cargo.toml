@@ -1,0 +1,12 @@
+[package]
+name = "mehfil-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode = "1.3"
+ggrs.workspace = true
+if-addrs = "0.16.0"
+serde.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
