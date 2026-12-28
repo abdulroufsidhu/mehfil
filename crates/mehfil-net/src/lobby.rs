@@ -7,7 +7,8 @@
 //! `started = true`, and from then on everyone builds the same rollback
 //! session from the same roster.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use serde::{Deserialize, Serialize};
 

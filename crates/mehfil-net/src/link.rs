@@ -8,8 +8,10 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// Multicast group and port that discovery beacons go to.
@@ -96,6 +98,12 @@ pub struct UdpLink {
 pub const RECV_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl UdpLink {
+    #[cfg(target_arch = "wasm32")]
+    pub fn bind(_: &str, _: LinkKind, _: Ipv4Addr, _: Ipv4Addr) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn bind(name: &str, kind: LinkKind, ip: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         // Blocking with a timeout: a dedicated thread waits on each link, so a
@@ -200,7 +208,15 @@ impl UdpLink {
     }
 }
 
+/// Browsers have no raw UDP: the web build gets no IP links. (Web players
+/// will join over WebRTC instead.)
+#[cfg(target_arch = "wasm32")]
+pub fn open_ip_links() -> Vec<UdpLink> {
+    Vec::new()
+}
+
 /// Opens one link per usable IPv4 interface, plus loopback.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_ip_links() -> Vec<UdpLink> {
     let mut links = Vec::new();
     let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
@@ -230,7 +246,13 @@ pub fn open_ip_links() -> Vec<UdpLink> {
     links
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn open_discovery_socket(_: &[UdpLink]) -> io::Result<UdpSocket> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// The socket that hears discovery beacons on every interface.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_discovery_socket(links: &[UdpLink]) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;

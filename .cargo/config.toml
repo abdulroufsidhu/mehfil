@@ -1,7 +1,2 @@
 [alias]
 xtask = "run -q -p xtask --"
-
-[target.wasm32-unknown-unknown]
-# Games keep almost nothing on the stack; a small stack keeps memory (and
-# therefore rollback snapshots) small.
-rustflags = ["-C", "link-arg=-zstack-size=65536"]

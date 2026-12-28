@@ -82,6 +82,31 @@ winit cannot rebuild its event loop in a running process, so when Android
 finishes the activity (rather than just backgrounding it) the app ends its
 process, and the next launch starts fresh.
 
+### Web
+
+```sh
+cargo install wasm-bindgen-cli --version <the version in Cargo.lock> --locked
+cargo xtask web           # -> dist/web/
+python3 -m http.server -d dist/web 8080   # then open http://localhost:8080
+```
+
+Browsers have no raw UDP, so the web version plays solo for now; web players
+will join nearby games over WebRTC later.
+
+### iOS
+
+`cargo xtask ios` (macOS with Xcode) builds an unsigned
+`dist/mehfil-<version>-ios-unsigned.ipa`. An iPhone only runs it once it is
+signed, with an Apple developer account or a sideloading tool. Finding games
+by multicast on iOS also needs Apple's multicast networking entitlement.
+
+### Continuous integration
+
+`.github/workflows/build.yml` builds Linux, Windows, macOS, Android, web and
+iOS for every pull request into `master` (all must pass before merging) and
+again after each merge, when the builds are kept as downloadable artifacts on
+the workflow run. `master` only changes through pull requests.
+
 ### Firewall
 
 Mehfil uses UDP ports 47777 (discovery) and 47778–47800 (game traffic).
@@ -108,4 +133,6 @@ same check headless.
 
 Phase 1 (this): platform core, extension loader with capabilities, the
 shooter (horde, team deathmatch, swarm stress test), LAN multipath with
-rollback, on Linux and Android (arm64). Next: iOS and web clients, then BLE.
+rollback, on Linux and Android (arm64); Windows, macOS, web (solo) and
+unsigned iOS builds in CI. Next: web players joining over WebRTC, testing on
+iPhone, then BLE.

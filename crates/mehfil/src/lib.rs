@@ -14,7 +14,8 @@ mod session;
 mod ui;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use bevy::prelude::*;
 use bevy::window::{PresentMode, PrimaryWindow};
@@ -149,6 +150,14 @@ impl Platform {
     /// Networking exists only while a game that asked for it is selected.
     fn sync_networking(&mut self) {
         let wants = self.ext().is_some_and(|e| e.multiplayer().is_some());
+        if cfg!(target_arch = "wasm32") {
+            // Browsers have no raw UDP (and no threads here). Web players
+            // will join over WebRTC; until then the web build plays solo.
+            if wants {
+                self.mesh_error = Some("not available in the browser yet".to_owned());
+            }
+            return;
+        }
         if wants && self.mesh.is_none() {
             match Mesh::new(&self.name) {
                 Ok(m) => {
@@ -503,6 +512,10 @@ pub fn run_with(extra: impl FnOnce(&mut App)) {
             title,
             present_mode,
             resolution: (1280, 800).into(),
+            // Web: draw into the page's canvas and follow its size.
+            canvas: Some("#mehfil".to_owned()),
+            fit_canvas_to_parent: true,
+            prevent_default_event_handling: true,
             ..default()
         }),
         ..default()

@@ -375,14 +375,14 @@ mod tests {
             for t in 0..600 {
                 vm.step(&inputs(t, 4)).unwrap();
             }
-            let t0 = std::time::Instant::now();
+            let t0 = web_time::Instant::now();
             let steps = 300;
             for t in 600..600 + steps {
                 vm.step(&inputs(t, 4)).unwrap();
             }
             let per_step = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
             let mut snap = Vec::new();
-            let t1 = std::time::Instant::now();
+            let t1 = web_time::Instant::now();
             for _ in 0..100 {
                 vm.save_into(&mut snap);
             }

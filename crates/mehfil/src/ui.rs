@@ -260,7 +260,7 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
                     }
                 });
 
-                if ext.multiplayer().is_some() {
+                if ext.multiplayer().is_some() && p.mesh.is_some() {
                     ui.add_space(22.0);
                     ui.label(RichText::new("NEARBY GAMES").small().color(MUTED));
                     ui.add_space(4.0);

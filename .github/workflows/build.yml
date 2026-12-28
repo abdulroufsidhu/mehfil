@@ -1,0 +1,156 @@
+# Builds Mehfil for every platform.
+#
+# Pull requests into master: every platform must build before the PR can be
+# merged (these jobs are required checks on master).
+# Merges into master: the same builds, uploaded as downloadable artifacts.
+name: build
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            exe: mehfil
+          - name: windows-x86_64
+            os: windows-latest
+            exe: mehfil.exe
+          - name: macos-arm64
+            os: macos-latest
+            exe: mehfil
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Build the shooter extension
+        run: cargo xtask dist
+      - name: Test
+        run: cargo test --release -p mehfil -p mehfil-net -p mehfil-abi
+      - name: Build Mehfil (shooter built in)
+        run: cargo build --release -p mehfil --features builtin
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p out
+          cp "target/release/${{ matrix.exe }}" out/
+          cp README.md out/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: mehfil-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
+
+  android:
+    name: android-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Release signing key
+        # With the MEHFIL_KEYSTORE_B64 and MEHFIL_KEYSTORE_PASS secrets set,
+        # CI signs with the real release key. Without them, xtask makes a
+        # throwaway key, so the APK installs but can't update a release build.
+        env:
+          KEYSTORE_B64: ${{ secrets.MEHFIL_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.MEHFIL_KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "MEHFIL_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "MEHFIL_KEYSTORE_PASS=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No release key secret: the APK is signed with a throwaway key."
+          fi
+      - name: Build APK
+        run: cargo xtask apk
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: mehfil-android-arm64
+          path: dist/*.apk
+          if-no-files-found: error
+
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+      - name: Find the wasm-bindgen version in Cargo.lock
+        id: bindgen
+        run: |
+          ver=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - name: Build the web version
+        run: cargo xtask web
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: mehfil-web
+          path: dist/web/
+          if-no-files-found: error
+
+  ios:
+    name: ios-arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build the iOS app (unsigned)
+        run: cargo xtask ios
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: mehfil-ios-unsigned
+          path: dist/*.ipa
+          if-no-files-found: error
