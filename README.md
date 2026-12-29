@@ -5,9 +5,10 @@ Android, iOS, web, Windows, macOS and Linux. Devices find each other and play
 over every link they share at once (Wi-Fi/LAN today; Bluetooth LE and Wi-Fi
 Direct next), keeping whichever copy of each packet arrives first.
 
-Games are **extensions**: sandboxed WebAssembly modules with a manifest. The
-first game, a top-down shooter, is simply the extension that ships
-pre-installed.
+Games are **extensions**: sandboxed WebAssembly modules with a manifest.
+Mehfil itself ships without games. Its Get games page lists the published
+catalog, downloads a game (checking every file's SHA-256) and installs it; the
+first game is a top-down shooter.
 
 ## How it fits together
 
@@ -16,9 +17,18 @@ crates/mehfil-abi    the contract between platform and games (no_std)
 crates/mehfil-net    links, discovery, multipath mesh, lobby, GGRS transport
 crates/mehfil        the platform app (Bevy): launcher, lobby, rendering, rollback
 extensions/shooter   the first game, compiled to wasm32
-xtask                packaging: `cargo xtask dist`
+xtask                packaging: `cargo xtask dist|catalog|apk|web|ios`
 ```
 
+* **Games are downloaded, not bundled.** `cargo xtask catalog` writes
+  `dist/catalog/`: a `catalog.toml` listing each game with its files' sizes
+  and SHA-256, and the files under `<id>/`. On every merge into `master`, CI
+  publishes that folder as the only commit of the `extensions` branch, and
+  the app reads it from
+  `https://raw.githubusercontent.com/abdulroufsidhu/mehfil/extensions/catalog.toml`
+  (set `MEHFIL_CATALOG`, when running or building, to use another). Games
+  install into the app's data folder (`~/.local/share/mehfil/extensions` on
+  Linux); in the browser they stay in memory for the visit.
 * **Games only describe rules and shapes.** The platform owns the window,
   input, rendering, networking and rollback. Outlines are drawn by the
   platform from a role: blue for you, green for teammates, red for enemies.
@@ -50,13 +60,22 @@ Needs Rust (pinned in `rust-toolchain.toml`, with the `wasm32-unknown-unknown`
 target).
 
 ```sh
-cargo xtask dist          # build games into dist/extensions/
-cargo run --release       # the platform
+cargo run --release       # the platform; install games from Get games
 ```
+
+To play the games in this checkout instead of the published ones:
+
+```sh
+cargo xtask dist          # build games into dist/extensions/
+MEHFIL_EXTENSIONS=dist/extensions cargo run --release
+```
+
+Debug builds (`cargo run`) find `dist/extensions` by themselves.
 
 ### Two players on one machine
 
 ```sh
+export MEHFIL_EXTENSIONS=dist/extensions
 cargo run --release -- --name Host --host 2 &
 cargo run --release -- --name Guest --join
 ```
@@ -71,8 +90,8 @@ cargo xtask apk           # -> dist/mehfil-<version>-arm64-v8a.apk
 adb install -r dist/mehfil-*-arm64-v8a.apk
 ```
 
-The APK is a NativeActivity (no Java/Gradle). The shooter is compiled into it,
-so it's pre-installed. The first run creates a release signing key at
+The APK is a NativeActivity (no Java/Gradle) and holds no games; they
+download from Get games. The first run creates a release signing key at
 `~/.android/mehfil-release.jks` (password in `mehfil-release.password`); back
 both up, because Android only accepts updates signed with the same key. Set
 `MEHFIL_KEYSTORE` and `MEHFIL_KEYSTORE_PASS` to use your own key instead.
@@ -110,7 +129,7 @@ by multicast on iOS also needs Apple's multicast networking entitlement.
 `.github/workflows/build.yml` builds Linux, Windows, macOS, Android, web and
 iOS for every pull request into `master` (all must pass before merging) and
 again after each merge, when the builds are kept as downloadable artifacts on
-the workflow run. `master` only changes through pull requests.
+the workflow run and the games are published to the `extensions` branch. `master` only changes through pull requests.
 
 ### Firewall
 

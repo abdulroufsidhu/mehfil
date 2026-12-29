@@ -2,7 +2,9 @@
 #
 # Pull requests into master: every platform must build before the PR can be
 # merged (these jobs are required checks on master).
-# Merges into master: the same builds, uploaded as downloadable artifacts.
+# Merges into master: the same builds, uploaded as downloadable artifacts,
+# and the games published to the `extensions` branch, where the app's
+# Get games page finds them.
 name: build
 
 on:
@@ -50,12 +52,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-      - name: Build the shooter extension
+      - name: Build the games (the tests use them)
         run: cargo xtask dist
       - name: Test
         run: cargo test --release -p mehfil -p mehfil-net -p mehfil-abi
-      - name: Build Mehfil (shooter built in)
-        run: cargo build --release -p mehfil --features builtin
+      - name: Build Mehfil (no games inside; they download from the catalog)
+        run: cargo build --release -p mehfil
       - name: Package
         shell: bash
         run: |
@@ -68,6 +70,35 @@ jobs:
           name: mehfil-${{ matrix.name }}
           path: out/
           if-no-files-found: error
+
+  games:
+    name: games
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: games
+      - name: Build the games and the catalog
+        run: cargo xtask catalog
+      - name: Publish to the extensions branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # One commit, replaced on every merge: the branch holds only the
+          # current catalog, so it never grows.
+          cd dist/catalog
+          git init -q -b extensions
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Games built from ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" extensions
 
   android:
     name: android-arm64

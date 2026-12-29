@@ -1,10 +1,12 @@
 //! Finding and describing installed games (extensions).
 //!
 //! An extension is a folder holding `manifest.toml`, the game's WebAssembly
-//! module and any assets. The game pre-installed with the platform is just
-//! the first such folder.
+//! module and any assets. Mehfil ships without games: they are installed from
+//! the catalog (see [`crate::store`]).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -70,8 +72,12 @@ pub struct Mode {
 pub enum Source {
     /// An installed extension folder.
     Dir(PathBuf),
-    /// Compiled into the platform: the pre-installed games.
+    /// Compiled into the platform (feature `builtin`, for offline builds).
     Embedded { wasm: &'static [u8] },
+    /// Downloaded into memory: the browser, which has no folders.
+    Memory {
+        files: Arc<HashMap<String, Vec<u8>>>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +104,15 @@ impl Extension {
         })
     }
 
+    pub fn in_memory(manifest: &str, files: HashMap<String, Vec<u8>>) -> Result<Self, String> {
+        Ok(Self {
+            manifest: parse_manifest(manifest)?,
+            source: Source::Memory {
+                files: Arc::new(files),
+            },
+        })
+    }
+
     pub fn id(&self) -> &str {
         &self.manifest.game.id
     }
@@ -109,6 +124,10 @@ impl Extension {
                 std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
             }
             Source::Embedded { wasm } => Ok(wasm.to_vec()),
+            Source::Memory { files } => files
+                .get(&self.manifest.game.entry)
+                .cloned()
+                .ok_or_else(|| format!("{} is missing", self.manifest.game.entry)),
         }
     }
 
@@ -179,7 +198,8 @@ pub fn search_dirs() -> Vec<PathBuf> {
     if let Some(data) = data_dir() {
         dirs.push(data.join("extensions"));
     }
-    // Development: running from the repository.
+    // Development: games built by `cargo xtask dist` in the repository.
+    #[cfg(debug_assertions)]
     dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/extensions"));
     dirs
 }
@@ -190,16 +210,33 @@ pub fn user_extensions_dir() -> Option<PathBuf> {
 }
 
 fn data_dir() -> Option<PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    return None;
+    #[cfg(target_os = "android")]
+    return bevy::android::ANDROID_APP
+        .get()
+        .and_then(|app| app.internal_data_path())
+        .map(|p| p.join("mehfil"));
+    #[cfg(target_os = "ios")]
+    return std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/mehfil"));
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
     let base =
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        target_arch = "wasm32"
+    )))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    base.map(|b| b.join("mehfil"))
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    return base.map(|b| b.join("mehfil"));
 }
 
 /// Every valid extension found; the first copy of an id wins.
@@ -213,7 +250,10 @@ pub fn discover() -> (Vec<Extension>, Vec<String>) {
         let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         entries.sort();
         for path in entries {
-            if !path.join("manifest.toml").exists() {
+            let hidden = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if hidden || !path.join("manifest.toml").exists() {
                 continue;
             }
             match Extension::load(&path) {

@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-mehfil = { path = "../mehfil", features = ["builtin"] }
+mehfil = { path = "../mehfil" }
 bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
