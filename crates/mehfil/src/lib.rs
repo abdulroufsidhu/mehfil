@@ -73,6 +73,9 @@ pub struct Platform {
     pub screen: Screen,
     pub notice: Option<String>,
     pub show_net: bool,
+    /// Where the local player aims, in window pixels: the game draws its own
+    /// crosshair there (the system cursor is hidden while playing).
+    pub crosshair: Option<Vec2>,
     /// Show on-screen touch controls.
     pub touch_seen: bool,
     started_at: Instant,
@@ -108,6 +111,7 @@ impl Platform {
             screen: Screen::Library,
             notice: None,
             show_net: false,
+            crosshair: None,
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             started_at: Instant::now(),
             last_log: Instant::now(),
@@ -381,6 +385,21 @@ fn log_net(p: &Platform, mesh: &MeshState) {
     }
 }
 
+/// Hides the system cursor while playing with mouse and keyboard; the game
+/// draws a crosshair instead. (Some desktops also hide the cursor whenever a
+/// key is pressed, which would otherwise leave the player blind.)
+fn cursor_system(
+    p: NonSend<Platform>,
+    mut cursors: Query<&mut bevy::window::CursorOptions, With<PrimaryWindow>>,
+) {
+    let visible = !(p.screen == Screen::Playing && p.crosshair.is_some() && !p.show_net);
+    for mut c in &mut cursors {
+        if c.visible != visible {
+            c.visible = visible;
+        }
+    }
+}
+
 /// Reads input and advances the game.
 #[allow(clippy::too_many_arguments)]
 fn play_system(
@@ -436,6 +455,16 @@ fn play_system(
             ui_wants_pointer,
         )
     };
+    p.crosshair = None;
+    if !bot && !p.touch_seen {
+        if let Ok(w) = windows.single() {
+            let px_per_world = w.height().max(1.0) / cam_h;
+            let centre = Vec2::new(w.width(), w.height()) / 2.0;
+            p.crosshair =
+                Some(centre + Vec2::new(input.aim_x as f32, -(input.aim_y as f32)) * px_per_world);
+        }
+    }
+    let Some(sim) = p.sim.as_mut() else { return };
     sim.update(input);
     if let Some(reason) = sim.ended.clone() {
         p.notice = Some(format!("Game ended: {reason}"));
@@ -523,7 +552,10 @@ pub fn run_with(extra: impl FnOnce(&mut App)) {
     .add_plugins(EguiPlugin::default())
     .insert_non_send(Platform::new(opts))
     .add_systems(Startup, (render::setup, ui::setup_style))
-    .add_systems(Update, (net_system, play_system, render::draw).chain())
+    .add_systems(
+        Update,
+        (net_system, play_system, cursor_system, render::draw).chain(),
+    )
     .add_systems(EguiPrimaryContextPass, ui::ui_system);
     extra(&mut app);
     app.run();
