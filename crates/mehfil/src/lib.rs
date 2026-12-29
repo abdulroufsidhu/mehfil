@@ -8,6 +8,7 @@
 
 pub mod extension;
 mod input;
+pub mod launcher;
 mod render;
 pub mod runtime;
 mod session;
@@ -78,6 +79,12 @@ pub struct Platform {
     pub crosshair: Option<Vec2>,
     /// Show on-screen touch controls.
     pub touch_seen: bool,
+    /// The launcher page shown on the library screen.
+    pub page: launcher::Page,
+    /// This frame's menu input (keyboard, gamepad, Back button).
+    pub nav: launcher::NavInput,
+    pub focus: launcher::Focus,
+    pub last_view: Option<(Screen, launcher::Page)>,
     started_at: Instant,
     last_log: Instant,
 }
@@ -112,6 +119,10 @@ impl Platform {
             notice: None,
             show_net: false,
             crosshair: None,
+            page: launcher::Page::Home,
+            nav: launcher::NavInput::default(),
+            focus: launcher::Focus::default(),
+            last_view: None,
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             started_at: Instant::now(),
             last_log: Instant::now(),
@@ -385,6 +396,83 @@ fn log_net(p: &Platform, mesh: &MeshState) {
     }
 }
 
+/// Menu input for the launcher: arrow keys, Enter and Esc, a gamepad's D-pad,
+/// left stick and face buttons, and Android's Back button. The stick repeats
+/// while held, like a key.
+fn nav_system(
+    mut p: NonSendMut<Platform>,
+    keys: Res<ButtonInput<KeyCode>>,
+    logical: Res<ButtonInput<bevy::input::keyboard::Key>>,
+    gamepads: Query<&Gamepad>,
+    time: Res<Time>,
+    mut stick: Local<(Option<launcher::Dir>, f32)>,
+) {
+    use launcher::Dir;
+    let mut nav = launcher::NavInput::default();
+    if p.screen == Screen::Playing {
+        p.nav = nav;
+        return;
+    }
+    for (k, d) in [
+        (KeyCode::ArrowUp, Dir::Up),
+        (KeyCode::ArrowDown, Dir::Down),
+        (KeyCode::ArrowLeft, Dir::Left),
+        (KeyCode::ArrowRight, Dir::Right),
+    ] {
+        if keys.just_pressed(k) {
+            nav.dir = Some(d);
+        }
+    }
+    nav.accept = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
+    nav.back = keys.any_just_pressed([KeyCode::Escape, KeyCode::BrowserBack])
+        || logical.just_pressed(bevy::input::keyboard::Key::BrowserBack);
+
+    let mut held = None;
+    for pad in gamepads.iter() {
+        nav.gamepad = true;
+        for (b, d) in [
+            (GamepadButton::DPadUp, Dir::Up),
+            (GamepadButton::DPadDown, Dir::Down),
+            (GamepadButton::DPadLeft, Dir::Left),
+            (GamepadButton::DPadRight, Dir::Right),
+        ] {
+            if pad.just_pressed(b) {
+                nav.dir = Some(d);
+            }
+        }
+        nav.accept |= pad.just_pressed(GamepadButton::South);
+        nav.back |= pad.just_pressed(GamepadButton::East);
+        nav.x |= pad.just_pressed(GamepadButton::West);
+        nav.y |= pad.just_pressed(GamepadButton::North);
+        let l = pad.left_stick();
+        if l.length() > 0.6 {
+            held = Some(if l.x.abs() > l.y.abs() {
+                if l.x > 0.0 { Dir::Right } else { Dir::Left }
+            } else if l.y > 0.0 {
+                Dir::Up
+            } else {
+                Dir::Down
+            });
+        }
+    }
+    // Stick: move once on push, then repeat while held.
+    let (last, timer) = &mut *stick;
+    if held != *last {
+        *last = held;
+        *timer = 0.35;
+        if held.is_some() {
+            nav.dir = held;
+        }
+    } else if held.is_some() {
+        *timer -= time.delta_secs();
+        if *timer <= 0.0 {
+            *timer = 0.12;
+            nav.dir = held;
+        }
+    }
+    p.nav = nav;
+}
+
 /// Hides the system cursor while playing with mouse and keyboard; the game
 /// draws a crosshair instead. (Some desktops also hide the cursor whenever a
 /// key is pressed, which would otherwise leave the player blind.)
@@ -420,16 +508,12 @@ fn play_system(
     if keys.just_pressed(KeyCode::F3) {
         p.show_net = !p.show_net;
     }
-    if p.screen != Screen::Playing {
-        // Android's Back button leaves a lobby. On the library it does
-        // nothing, so a press meant for leaving a match can't also quit.
-        if back && p.screen != Screen::Library {
-            p.leave();
-        }
-        return;
-    }
     if touches.iter().next().is_some() {
         p.touch_seen = true;
+    }
+    if p.screen != Screen::Playing {
+        // Menus take Back through `nav_system`.
+        return;
     }
     if back || keys.just_pressed(KeyCode::Escape) {
         p.leave();
@@ -554,7 +638,14 @@ pub fn run_with(extra: impl FnOnce(&mut App)) {
     .add_systems(Startup, (render::setup, ui::setup_style))
     .add_systems(
         Update,
-        (net_system, play_system, cursor_system, render::draw).chain(),
+        (
+            nav_system,
+            net_system,
+            play_system,
+            cursor_system,
+            render::draw,
+        )
+            .chain(),
     )
     .add_systems(EguiPrimaryContextPass, ui::ui_system);
     extra(&mut app);

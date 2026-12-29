@@ -14,7 +14,7 @@ pre-installed.
 ```
 crates/mehfil-abi    the contract between platform and games (no_std)
 crates/mehfil-net    links, discovery, multipath mesh, lobby, GGRS transport
-crates/mehfil        the platform app (Bevy): library, lobby, rendering, rollback
+crates/mehfil        the platform app (Bevy): launcher, lobby, rendering, rollback
 extensions/shooter   the first game, compiled to wasm32
 xtask                packaging: `cargo xtask dist`
 ```
@@ -35,6 +35,11 @@ xtask                packaging: `cargo xtask dist`
   `all`, or `adaptive` / `best`) and the receiver de-duplicates by sequence
   number. The F3 overlay shows each path's RTT, jitter, loss and how often it
   delivered first.
+* **A launcher for the couch.** Library, game page, lobby, settings and a
+  "Get games" page, sized for touch and fully usable with a gamepad (D-pad or
+  left stick to move, A to select, B to go back) or the keyboard (arrow keys,
+  Enter, Esc). Sizes follow the window height, so phones get the same layout.
+  Font: Inter (SIL OFL 1.1, `crates/mehfil/assets/fonts`).
 * **Networking runs on its own threads.** One receiver per link blocks on its
   socket, so pings are answered and inputs are queued the instant they land,
   independent of the frame rate; a timer thread sends beacons and pings.
