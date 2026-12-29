@@ -3,6 +3,9 @@
 //! * `cargo xtask dist`: compiles every extension to WebAssembly and lays it
 //!   out under `dist/extensions/<id>/`, where the platform finds it.
 //! * `cargo xtask apk`: builds a signed release APK (arm64) into `dist/`.
+//! * `cargo xtask web`: builds the browser version into `dist/web/`.
+//! * `cargo xtask ios`: (macOS only) builds an unsigned iOS app into
+//!   `dist/mehfil-<version>-ios-unsigned.ipa`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -15,8 +18,16 @@ fn main() {
             dist();
             apk();
         }
+        "web" => {
+            dist();
+            web();
+        }
+        "ios" => {
+            dist();
+            ios();
+        }
         _ => {
-            eprintln!("usage: cargo xtask dist|apk");
+            eprintln!("usage: cargo xtask dist|apk|web|ios");
             exit(2);
         }
     }
@@ -367,6 +378,172 @@ fn apk() {
         size as f64 / (1024.0 * 1024.0)
     );
 }
+
+/// The web version: Mehfil compiled to WebAssembly with the shooter built in,
+/// plus the JavaScript glue from wasm-bindgen and a page to host it.
+fn web() {
+    let root = root();
+    let target = "wasm32-unknown-unknown";
+    run(Command::new(cargo_for(target)).current_dir(&root).args([
+        "build",
+        "--profile",
+        "web",
+        "--target",
+        target,
+        "-p",
+        "mehfil",
+        "--features",
+        "builtin",
+    ]));
+
+    // wasm-bindgen's CLI must match the library version exactly.
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let want = lock
+        .split("[[package]]")
+        .find(|p| p.contains("name = \"wasm-bindgen\"\n"))
+        .map(|p| field(p, "version"))
+        .expect("wasm-bindgen in Cargo.lock");
+    let have = Command::new("wasm-bindgen")
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if !have.ends_with(&want) {
+        eprintln!(
+            "xtask: need wasm-bindgen {want} (found '{have}'); install it with:\n  \
+             cargo install wasm-bindgen-cli --version {want} --locked"
+        );
+        exit(1);
+    }
+
+    let out = root.join("dist/web");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    run(Command::new("wasm-bindgen")
+        .args(["--target", "web", "--no-typescript", "--out-dir"])
+        .arg(&out)
+        .args(["--out-name", "mehfil"])
+        .arg(root.join("target").join(target).join("web/mehfil.wasm")));
+    std::fs::write(out.join("index.html"), WEB_PAGE).unwrap();
+    let size = std::fs::metadata(out.join("mehfil_bg.wasm")).unwrap().len();
+    println!(
+        "built {} ({:.1} MiB of WebAssembly); serve the folder over HTTP to play",
+        out.display(),
+        size as f64 / 1048576.0
+    );
+}
+
+/// An unsigned iOS app. It must be signed (Xcode with an Apple developer
+/// account, or a sideloading tool) before an iPhone will run it.
+fn ios() {
+    let root = root();
+    let target = "aarch64-apple-ios";
+    if !cfg!(target_os = "macos") {
+        eprintln!("xtask: iOS builds need macOS with Xcode");
+        exit(1);
+    }
+    run(Command::new(cargo_for(target)).current_dir(&root).args([
+        "build",
+        "--release",
+        "--target",
+        target,
+        "-p",
+        "mehfil",
+        "--features",
+        "builtin",
+    ]));
+    let version = env!("CARGO_PKG_VERSION");
+    let work = root.join("target/ios");
+    let _ = std::fs::remove_dir_all(&work);
+    let app = work.join("Payload/Mehfil.app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::copy(
+        root.join("target").join(target).join("release/mehfil"),
+        app.join("mehfil"),
+    )
+    .unwrap();
+    std::fs::copy(
+        root.join("crates/mehfil-android/res/mipmap-xxxhdpi/ic_launcher.png"),
+        app.join("AppIcon.png"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Info.plist"),
+        IOS_PLIST.replace("{VERSION}", version),
+    )
+    .unwrap();
+    std::fs::write(app.join("PkgInfo"), "APPL????").unwrap();
+    let ipa = root
+        .join("dist")
+        .join(format!("mehfil-{version}-ios-unsigned.ipa"));
+    std::fs::create_dir_all(root.join("dist")).unwrap();
+    let _ = std::fs::remove_file(&ipa);
+    run(Command::new("zip")
+        .current_dir(&work)
+        .args(["-qr"])
+        .arg(&ipa)
+        .arg("Payload"));
+    println!("built {}", ipa.display());
+}
+
+const IOS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>abdulroufsidhu.mehfil</string>
+  <key>CFBundleName</key><string>Mehfil</string>
+  <key>CFBundleDisplayName</key><string>Mehfil</string>
+  <key>CFBundleExecutable</key><string>mehfil</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{VERSION}</string>
+  <key>CFBundleVersion</key><string>{VERSION}</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+  <key>CFBundleIconFiles</key><array><string>AppIcon.png</string></array>
+  <key>MinimumOSVersion</key><string>15.0</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+  <key>UILaunchScreen</key><dict/>
+  <key>UIRequiresFullScreen</key><true/>
+  <key>UIStatusBarHidden</key><true/>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Mehfil finds and connects to games on devices near you.</string>
+</dict>
+</plist>
+"#;
+
+const WEB_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Mehfil</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1e27; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center;
+             color: #8a90a2; font: 16px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div id="loading">Loading Mehfil…</div>
+<canvas id="mehfil"></canvas>
+<script type="module">
+  import init from "./mehfil.js";
+  init().catch((e) => {
+    // Bevy hands control to the browser by throwing; that is not an error.
+    if (!String(e).includes("Using exceptions for control flow")) throw e;
+  }).finally(() => document.getElementById("loading").remove());
+</script>
+</body>
+</html>
+"#;
 
 fn field_opt(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| {

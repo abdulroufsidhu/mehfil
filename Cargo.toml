@@ -27,3 +27,8 @@ opt-level = 2
 # Extensions: optimise even in dev builds, the interpreter is slow enough.
 [profile.dev.package.mehfil-shooter]
 opt-level = 3
+
+# The web version: optimised for download size rather than speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"

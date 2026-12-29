@@ -2921,8 +2921,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3363,6 +3365,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
 dependencies = [
  "cfg-if",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -3749,12 +3754,14 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "bytemuck",
+ "getrandom 0.4.4",
  "ggrs",
  "mehfil-abi",
  "mehfil-net",
  "serde",
  "toml",
  "wasmi",
+ "web-time",
 ]
 
 [[package]]
@@ -3780,10 +3787,13 @@ name = "mehfil-net"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "getrandom 0.2.17",
  "ggrs",
  "if-addrs",
+ "instant",
  "serde",
  "socket2",
+ "web-time",
 ]
 
 [[package]]

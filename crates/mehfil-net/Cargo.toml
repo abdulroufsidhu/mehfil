@@ -7,6 +7,15 @@ license.workspace = true
 [dependencies]
 bincode = "1.3"
 ggrs.workspace = true
-if-addrs = "0.16.0"
 serde.workspace = true
+web-time = "1"
+
+# Raw sockets and interface lists exist only outside the browser.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+if-addrs = "0.16.0"
 socket2 = { version = "0.6.7", features = ["all"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+# GGRS's clock; without this it expects a `now` import that browsers lack.
+instant = { version = "0.1", features = ["wasm-bindgen"] }

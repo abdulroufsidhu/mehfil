@@ -22,3 +22,9 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "ui",
 ] }
 bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts"] }
+web-time = "1"
+
+# The web build: WebGL2 rendering and browser randomness.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["webgl2"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
