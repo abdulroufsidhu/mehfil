@@ -184,6 +184,11 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Where the user installs extra games (shown on the Get games page).
+pub fn user_extensions_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("extensions"))
+}
+
 fn data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
