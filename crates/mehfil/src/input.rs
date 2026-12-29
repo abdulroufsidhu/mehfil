@@ -56,23 +56,7 @@ pub fn gather(
     cam_height: f32,
     ui_wants_pointer: bool,
 ) -> Input {
-    let mut mv = Vec2::ZERO;
-    if keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
-        mv.y += 1.0;
-    }
-    if keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
-        mv.y -= 1.0;
-    }
-    if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
-        mv.x += 1.0;
-    }
-    if keys.any_pressed([KeyCode::KeyA, KeyCode::ArrowLeft]) {
-        mv.x -= 1.0;
-    }
-    let mut fire = !ui_wants_pointer && mouse.pressed(MouseButton::Left);
-    let mut dash =
-        keys.any_pressed([KeyCode::Space, KeyCode::ShiftLeft]) || mouse.pressed(MouseButton::Right);
-
+    let (mut mv, arrows, mut fire, mut dash) = keyboard(keys, mouse, ui_wants_pointer);
     // The camera is centred on the local player, so aim is the cursor's
     // offset from the window centre, converted to world units.
     let mut aim = Vec2::ZERO;
@@ -83,6 +67,10 @@ pub fn gather(
             aim = (cursor - centre) * world_per_px;
             aim.y = -aim.y;
         }
+    }
+    if arrows != Vec2::ZERO {
+        aim = arrows.normalize() * STICK_AIM_DISTANCE;
+        fire = true;
     }
 
     for pad in gamepads.iter() {
@@ -136,6 +124,33 @@ pub fn gather(
     pack(mv, aim, fire, dash)
 }
 
+/// Keyboard and mouse buttons: (move, arrow-key aim, fire, dash).
+///
+/// WASD moves. The arrow keys are a second stick: hold one to aim that way
+/// and fire. That keeps the game playable on laptops whose touchpad switches
+/// off while keys are held (a common default).
+fn keyboard(
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+    ui_wants_pointer: bool,
+) -> (Vec2, Vec2, bool, bool) {
+    let axis = |pos: KeyCode, neg: KeyCode| {
+        keys.pressed(pos) as i32 as f32 - keys.pressed(neg) as i32 as f32
+    };
+    let mv = Vec2::new(
+        axis(KeyCode::KeyD, KeyCode::KeyA),
+        axis(KeyCode::KeyW, KeyCode::KeyS),
+    );
+    let arrows = Vec2::new(
+        axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
+        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+    );
+    let fire = !ui_wants_pointer && mouse.pressed(MouseButton::Left);
+    let dash =
+        keys.any_pressed([KeyCode::Space, KeyCode::ShiftLeft]) || mouse.pressed(MouseButton::Right);
+    (mv, arrows, fire, dash)
+}
+
 pub fn pack(mv: Vec2, aim: Vec2, fire: bool, dash: bool) -> Input {
     let mv = mv.clamp_length_max(1.0);
     Input {
@@ -153,4 +168,35 @@ pub fn bot(t: f32, seed: f32) -> Input {
     let mv = Vec2::new(a.cos(), (a * 1.3).sin());
     let aim = Vec2::new((t * 2.1 + seed).cos(), (t * 2.1 + seed).sin()) * 300.0;
     pack(mv, aim, true, (t * 0.5).fract() < 0.02)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(codes: &[KeyCode]) -> ButtonInput<KeyCode> {
+        let mut k = ButtonInput::default();
+        for c in codes {
+            k.press(*c);
+        }
+        k
+    }
+
+    #[test]
+    fn wasd_moves_and_arrows_aim_independently() {
+        let mouse = ButtonInput::default();
+        let (mv, arrows, fire, _) = keyboard(
+            &held(&[KeyCode::KeyW, KeyCode::KeyD, KeyCode::ArrowLeft]),
+            &mouse,
+            false,
+        );
+        assert_eq!(mv, Vec2::new(1.0, 1.0));
+        assert_eq!(arrows, Vec2::new(-1.0, 0.0));
+        assert!(!fire, "arrow fire is decided by the caller");
+
+        // Arrows alone don't move the player any more.
+        let (mv, arrows, _, _) = keyboard(&held(&[KeyCode::ArrowUp]), &mouse, false);
+        assert_eq!(mv, Vec2::ZERO);
+        assert_eq!(arrows, Vec2::new(0.0, 1.0));
+    }
 }

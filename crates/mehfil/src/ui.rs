@@ -314,7 +314,7 @@ fn library(ctx: &egui::Context, p: &mut Platform) {
                 let help = if p.touch_seen {
                     "Left side of the screen moves · right side aims and fires · DASH to dash"
                 } else {
-                    "WASD move · mouse aim · click fire · Space dash · F3 network · Esc leave"
+                    "WASD move · mouse or arrow keys aim and fire · Space dash · F3 network · Esc leave"
                 };
                 ui.label(RichText::new(help).small().color(MUTED));
             });
@@ -539,6 +539,28 @@ fn hud(ctx: &egui::Context, p: &mut Platform, window: &Window) {
         FontId::proportional(13.0),
         MUTED,
     );
+
+    if let Some(c) = p.crosshair {
+        let fg = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("crosshair"),
+        ));
+        let c = egui::pos2(c.x, c.y);
+        let col = c32(OUTLINE_SELF);
+        let shadow = egui::Stroke::new(4.0, Color32::from_black_alpha(140));
+        let line = egui::Stroke::new(2.0, col);
+        for stroke in [shadow, line] {
+            fg.circle_stroke(c, 9.0, stroke);
+            for d in [
+                egui::vec2(1.0, 0.0),
+                egui::vec2(-1.0, 0.0),
+                egui::vec2(0.0, 1.0),
+                egui::vec2(0.0, -1.0),
+            ] {
+                fg.line_segment([c + d * 13.0, c + d * 19.0], stroke);
+            }
+        }
+    }
 }
 
 /// Buttons for what a keyboard does on desktop: leave, network stats.
@@ -608,9 +630,17 @@ fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches) {
 
 fn net_window(ctx: &egui::Context, p: &mut Platform) {
     let mut policy = p.policy;
+    let mut open = p.show_net;
+    // Top right, clear of the touch buttons at the top left, with its own
+    // close button so it can always be dismissed.
     egui::Window::new("Network")
-        .default_pos([16.0, 70.0])
-        .default_width(560.0)
+        .open(&mut open)
+        .anchor(Align2::RIGHT_TOP, [-16.0, 56.0])
+        .default_width(520.0)
+        .max_height(ctx.content_rect().height() - 80.0)
+        .collapsible(false)
+        .resizable(false)
+        .vscroll(true)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Send over:");
@@ -681,4 +711,5 @@ fn net_window(ctx: &egui::Context, p: &mut Platform) {
     if policy != p.policy {
         p.set_policy(policy);
     }
+    p.show_net = open;
 }
