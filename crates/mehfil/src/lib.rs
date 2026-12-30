@@ -12,6 +12,7 @@ pub mod launcher;
 mod render;
 pub mod runtime;
 mod session;
+pub mod store;
 mod ui;
 
 use std::sync::Arc;
@@ -85,6 +86,8 @@ pub struct Platform {
     pub nav: launcher::NavInput,
     pub focus: launcher::Focus,
     pub last_view: Option<(Screen, launcher::Page)>,
+    /// The game catalog and downloads.
+    pub store: store::Store,
     started_at: Instant,
     last_log: Instant,
 }
@@ -123,6 +126,7 @@ impl Platform {
             nav: launcher::NavInput::default(),
             focus: launcher::Focus::default(),
             last_view: None,
+            store: store::Store::new(),
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             started_at: Instant::now(),
             last_log: Instant::now(),
@@ -135,7 +139,49 @@ impl Platform {
             p.param = v;
         }
         p.show_net = p.opts.log_net;
+        if p.exts.is_empty() {
+            // Nothing to play yet: start where games are.
+            p.page = launcher::Page::Store;
+        }
         p
+    }
+
+    /// Takes in games that finished downloading.
+    fn poll_store(&mut self) {
+        for result in self.store.poll() {
+            match result {
+                Ok(ext) => {
+                    let id = ext.id().to_owned();
+                    let first = self.exts.is_empty();
+                    match self.exts.iter().position(|e| e.id() == id) {
+                        Some(i) => self.exts[i] = ext,
+                        None => self.exts.push(ext),
+                    }
+                    let i = self.exts.iter().position(|e| e.id() == id).unwrap_or(0);
+                    if first || i == self.selected {
+                        self.select(i);
+                    }
+                }
+                Err(e) => eprintln!("mehfil: install failed: {e}"),
+            }
+        }
+    }
+
+    /// Removes an installed game.
+    pub fn uninstall(&mut self, id: &str) {
+        let Some(i) = self.exts.iter().position(|e| e.id() == id) else {
+            return;
+        };
+        match store::uninstall(&self.exts[i]) {
+            Ok(()) => {
+                self.exts.remove(i);
+                if self.selected >= i && self.selected > 0 {
+                    self.selected -= 1;
+                }
+                self.select(self.selected.min(self.exts.len().saturating_sub(1)));
+            }
+            Err(e) => self.notice = Some(format!("Could not remove the game: {e}")),
+        }
     }
 
     pub fn ext(&self) -> Option<&Extension> {
@@ -408,6 +454,7 @@ fn nav_system(
     mut stick: Local<(Option<launcher::Dir>, f32)>,
 ) {
     use launcher::Dir;
+    p.poll_store();
     let mut nav = launcher::NavInput::default();
     if p.screen == Screen::Playing {
         p.nav = nav;

@@ -114,6 +114,14 @@ impl Focus {
         let current = self
             .current
             .and_then(|id| self.rects.iter().find(|r| r.0 == id).map(|r| r.1));
+        if !self.active
+            && let Some(primary) = self.rects.iter().find(|r| r.2)
+        {
+            // Until the user moves the focus, it follows the main action
+            // (which may appear a moment later, e.g. once a list loads).
+            self.current = Some(primary.0);
+            return;
+        }
         let Some(from) = current else {
             // Nothing focused (new screen): start on the main action.
             self.current = self
@@ -548,6 +556,9 @@ fn arc(painter: &egui::Painter, c: Pos2, r: f32, stroke: Stroke) {
 
 /// "Wi-Fi", "Wi-Fi · Ethernet", "This device only", "Offline"…
 fn connection_label(p: &Platform) -> (String, bool) {
+    if cfg!(target_arch = "wasm32") {
+        return ("Solo in the browser".into(), false);
+    }
     let Some(mesh) = &p.mesh else {
         return match &p.mesh_error {
             Some(_) if cfg!(target_arch = "wasm32") => ("Solo in the browser".into(), false),
@@ -629,7 +640,7 @@ fn home(ui: &mut Ui, p: &mut Platform, v: &mut View) {
         if let Some(ext) = p.ext().cloned() {
             hero(ui, p, v, &ext, left_w);
         } else {
-            empty_library(ui, p, s);
+            empty_library(ui, p, v, left_w);
         }
         library_row(ui, p, v);
     };
@@ -651,27 +662,51 @@ fn home(ui: &mut Ui, p: &mut Platform, v: &mut View) {
     }
 }
 
-fn empty_library(ui: &mut Ui, p: &Platform, s: f32) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .corner_radius(CornerRadius::same((20.0 * s) as u8))
-        .inner_margin((32.0 * s) as i8)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new("No games installed")
-                    .font(bold(28.0 * s))
-                    .color(TEXT),
-            );
-            ui.label(
-                egui::RichText::new("Open Get games to see how to add one.")
-                    .font(regular(16.0 * s))
-                    .color(TEXT_2),
-            );
-            for e in &p.ext_errors {
-                ui.label(egui::RichText::new(e).font(regular(13.0 * s)).color(RED));
-            }
-        });
+fn empty_library(ui: &mut Ui, p: &mut Platform, v: &mut View, width: f32) {
+    let s = v.s;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 400.0 * s), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((20.0 * s) as u8),
+        Color32::from_rgb(0x19, 0x1c, 0x25),
+    );
+    rings(
+        &painter,
+        rect.right_center() - vec2(width * 0.25, 10.0 * s),
+        46.0 * s,
+        9.0 * s,
+    );
+    let inner = Rect::from_min_size(
+        rect.min + vec2(40.0 * s, 40.0 * s),
+        vec2((460.0 * s).min(width - 80.0 * s), rect.height() - 80.0 * s),
+    );
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::bottom_up(Align::Min)),
+    );
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing.y = 14.0 * s;
+    let w = text_width(ui, "Get games", bold(18.0 * s)) + 72.0 * s;
+    if button(ui, v, vec2(w, 56.0 * s), "Get games", Kind::Primary, true) {
+        p.page = Page::Store;
+    }
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(
+                "Mehfil is the place your games live. Pick one to download; it takes a few seconds.",
+            )
+            .font(regular(17.0 * s))
+            .color(TEXT_2),
+        )
+        .wrap(),
+    );
+    ui.label(
+        egui::RichText::new("No games yet")
+            .font(bold(48.0 * s))
+            .color(TEXT),
+    );
 }
 
 fn hero(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension, width: f32) {
@@ -969,6 +1004,9 @@ fn dashed_rect(painter: &egui::Painter, r: Rect, radius: f32, stroke: Stroke, da
 
 fn nearby(ui: &mut Ui, p: &mut Platform, v: &mut View) {
     let s = v.s;
+    if p.exts.is_empty() {
+        return;
+    }
     ui.spacing_mut().item_spacing.y = 12.0 * s;
     section_label(ui, s, "NEARBY GAMES");
     let Some(ext) = p.ext().cloned() else { return };
@@ -1186,7 +1224,7 @@ fn mode_cards(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension) {
                 );
                 ui.painter()
                     .galley(rect.min + vec2(pad, pad + 36.0 * s), g, TEXT_2);
-                if v.focus.item(ui, &resp, selected, s) {
+                if v.focus.item(ui, &resp, false, s) {
                     pick = Some(m.id);
                 }
             }
@@ -1623,30 +1661,195 @@ fn body(ui: &mut Ui, s: f32, text: &str) {
 }
 
 fn store(ui: &mut Ui, p: &mut Platform, v: &mut View) {
+    use crate::store::{CatalogState, Status, human_size};
     let s = v.s;
     ui.spacing_mut().item_spacing.y = 22.0 * s;
-    page_title(ui, p, v, "Get games", true);
-    card(ui, s, |ui| {
-        ui.label(
-            egui::RichText::new("More games are on the way")
-                .font(bold(22.0 * s))
-                .color(TEXT),
-        );
-        body(
-            ui,
-            s,
-            "Games for Mehfil are extensions you can add at any time. Until there is a store, add one by copying its folder (the one with manifest.toml in it) into:",
-        );
-        let dir = crate::extension::user_extensions_dir()
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| "(not available on this device)".into());
-        ui.label(
-            egui::RichText::new(dir)
-                .font(FontId::monospace(14.0 * s))
-                .color(TEXT),
-        );
-        body(ui, s, "Then restart Mehfil.");
-    });
+    page_title(ui, p, v, "Get games", false);
+
+    match p.store.catalog.clone() {
+        CatalogState::Loading => card(ui, s, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(20.0 * s).color(BLUE));
+                ui.label(
+                    egui::RichText::new("Loading the list of games…")
+                        .font(regular(17.0 * s))
+                        .color(TEXT_2),
+                );
+            });
+        }),
+        CatalogState::Failed(e) => {
+            let mut retry = false;
+            card(ui, s, |ui| {
+                ui.label(
+                    egui::RichText::new("Couldn't load the list of games")
+                        .font(bold(22.0 * s))
+                        .color(TEXT),
+                );
+                body(
+                    ui,
+                    s,
+                    &format!("Check the internet connection, then try again. ({e})"),
+                );
+                let w = text_width(ui, "Try again", bold(17.0 * s)) + 56.0 * s;
+                retry = button(ui, v, vec2(w, 52.0 * s), "Try again", Kind::Primary, true);
+            });
+            if retry {
+                p.store.refresh();
+            }
+        }
+        CatalogState::Ready(games) => {
+            if games.is_empty() {
+                card(ui, s, |ui| body(ui, s, "No games are published yet."));
+            }
+            let gap = 18.0 * s;
+            let cols = ((ui.available_width() + gap) / (380.0 * s + gap))
+                .floor()
+                .max(1.0);
+            let w = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor();
+            let mut action: Option<(String, &'static str)> = None;
+            let confirm_id = egui::Id::new("confirm-remove");
+            let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                for g in &games {
+                    let installed = p.exts.iter().find(|e| e.id() == g.id);
+                    let status = p.store.status(g, installed);
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(CornerRadius::same((16.0 * s) as u8))
+                        .inner_margin((20.0 * s) as i8)
+                        .show(ui, |ui| {
+                            ui.set_width(w - 40.0 * s);
+                            ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0 * s;
+                            let (art, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 120.0 * s),
+                                Sense::hover(),
+                            );
+                            let painter = ui.painter_at(art);
+                            painter.rect_filled(art, CornerRadius::same((12.0 * s) as u8), BG);
+                            arena_art(&painter, art);
+                            ui.label(egui::RichText::new(&g.name).font(bold(22.0 * s)).color(TEXT));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {} · version {}",
+                                    g.players(),
+                                    human_size(g.size()),
+                                    g.version
+                                ))
+                                .font(regular(13.0 * s))
+                                .color(MUTED),
+                            );
+                            body(ui, s, &g.description);
+                            ui.add_space(4.0 * s);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0 * s;
+                                let h = 48.0 * s;
+                                let mut btn = |ui: &mut Ui, label: &str, kind: Kind, act: &'static str| {
+                                    let bw = text_width(ui, label, bold(17.0 * s)) + 48.0 * s;
+                                    if button(ui, v, vec2(bw, h), label, kind, kind == Kind::Primary) {
+                                        action = Some((g.id.clone(), act));
+                                    }
+                                };
+                                match &status {
+                                    Status::NotInstalled => btn(ui, "Install", Kind::Primary, "install"),
+                                    Status::Installing { done, total } => {
+                                        let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                                        ui.add(
+                                            egui::ProgressBar::new(frac.max(0.05))
+                                                .desired_width(ui.available_width())
+                                                .desired_height(h)
+                                                .fill(BLUE)
+                                                .text(
+                                                    egui::RichText::new("Installing…")
+                                                        .font(bold(16.0 * s))
+                                                        .color(ON_BLUE),
+                                                )
+                                                .corner_radius(CornerRadius::same((14.0 * s) as u8)),
+                                        );
+                                    }
+                                    Status::Installed | Status::UpdateAvailable => {
+                                        if status == Status::UpdateAvailable {
+                                            btn(ui, "Update", Kind::Primary, "install");
+                                            btn(ui, "Play", Kind::Secondary, "play");
+                                        } else {
+                                            btn(ui, "Play", Kind::Primary, "play");
+                                        }
+                                        if confirming.as_deref() == Some(g.id.as_str()) {
+                                            btn(ui, "Yes, remove", Kind::Secondary, "remove");
+                                        } else {
+                                            btn(ui, "Remove", Kind::Secondary, "ask-remove");
+                                        }
+                                    }
+                                    Status::Incompatible => body(
+                                        ui,
+                                        s,
+                                        "Needs a different version of Mehfil. Update Mehfil to play it.",
+                                    ),
+                                    Status::Failed(e) => {
+                                        btn(ui, "Try again", Kind::Primary, "install");
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(e)
+                                                    .font(regular(13.0 * s))
+                                                    .color(RED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                            });
+                            });
+                        });
+                }
+            });
+            if let Some((id, act)) = action {
+                match act {
+                    "install" => {
+                        if let Some(g) = games.iter().find(|g| g.id == id) {
+                            p.store.install(g);
+                        }
+                    }
+                    "play" => {
+                        if let Some(i) = p.exts.iter().position(|e| e.id() == id) {
+                            p.select(i);
+                            p.page = Page::Game;
+                        }
+                    }
+                    "ask-remove" => {
+                        ui.data_mut(|d| d.insert_temp(confirm_id, id.clone()));
+                    }
+                    _ => {
+                        ui.data_mut(|d| d.remove::<String>(confirm_id));
+                        p.uninstall(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Games put in place by hand, for developers (not on phones, where the
+    // folder is private to the app).
+    let by_hand = cfg!(not(any(target_os = "android", target_os = "ios")));
+    if let Some(dir) = crate::extension::user_extensions_dir().filter(|_| by_hand) {
+        card(ui, s, |ui| {
+            ui.label(
+                egui::RichText::new("Adding a game by hand")
+                    .font(bold(16.0 * s))
+                    .color(TEXT),
+            );
+            body(
+                ui,
+                s,
+                "Copy a game's folder (the one with manifest.toml in it) into this folder, then restart Mehfil:",
+            );
+            ui.label(
+                egui::RichText::new(dir.display().to_string())
+                    .font(FontId::monospace(14.0 * s))
+                    .color(TEXT),
+            );
+        });
+    }
     if !p.ext_errors.is_empty() {
         card(ui, s, |ui| {
             ui.label(

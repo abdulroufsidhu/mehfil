@@ -23,6 +23,10 @@ bevy = { version = "0.20.1", default-features = false, features = [
 ] }
 bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts"] }
 web-time = "1"
+# Downloading games from the catalog. ring rather than aws-lc for TLS: it
+# cross-compiles to Android and iOS without CMake.
+ehttp = { version = "0.8", default-features = false, features = ["rustls-ring"] }
+sha2 = { version = "0.11", default-features = false }
 
 # The web build: WebGL2 rendering and browser randomness.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
