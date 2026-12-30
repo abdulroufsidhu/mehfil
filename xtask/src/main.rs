@@ -331,6 +331,7 @@ fn keystore() -> (PathBuf, String) {
 
 fn apk() {
     let root = root();
+    std::fs::create_dir_all(root.join("dist")).unwrap();
     let sdk = android_sdk();
     let ndk = std::env::var_os("ANDROID_NDK_HOME")
         .map(PathBuf::from)
