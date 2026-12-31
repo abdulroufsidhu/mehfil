@@ -81,6 +81,8 @@ pub struct Platform {
     pub crosshair: Option<Vec2>,
     /// Show on-screen touch controls.
     pub touch_seen: bool,
+    /// A gamepad is connected: label skills with its buttons.
+    pub pad_seen: bool,
     /// The launcher page shown on the library screen.
     pub page: launcher::Page,
     /// This frame's menu input (keyboard, gamepad, Back button).
@@ -134,6 +136,7 @@ impl Platform {
             store: store::Store::new(),
             scores: scores::Scores::load(),
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
+            pad_seen: false,
             started_at: Instant::now(),
             last_log: Instant::now(),
             frames: 0,
@@ -649,7 +652,17 @@ fn play_system(
         return;
     }
     let bot = p.opts.bot;
+    p.pad_seen = gamepads.iter().next().is_some();
     let Some(sim) = p.sim.as_mut() else { return };
+    let skill_bits: Vec<u16> = sim
+        .skills
+        .map(|b| {
+            b.skills[..b.count as usize]
+                .iter()
+                .map(|s| s.button)
+                .collect()
+        })
+        .unwrap_or_default();
     let cam_h = sim.vm.frame.header.cam_height.max(100.0);
     let ui_wants_pointer = egui
         .ctx_mut()
@@ -666,6 +679,7 @@ fn play_system(
             &gamepads,
             cam_h,
             ui_wants_pointer,
+            &skill_bits,
         )
     };
     p.crosshair = None;
@@ -679,6 +693,7 @@ fn play_system(
     }
     let Some(sim) = p.sim.as_mut() else { return };
     sim.update(input);
+    sim.skills = sim.vm.skills(sim.local as u32);
     p.check_result();
     let over = p.sim.as_ref().is_some_and(|s| s.outcome.is_some());
     if over {

@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, RichText, Stroke};
-use mehfil_abi::anchor;
+use mehfil_abi::{Skill, anchor};
 use mehfil_net::mesh::Policy;
 
 use crate::render::{OUTLINE_ENEMY, OUTLINE_SELF};
@@ -77,8 +77,10 @@ pub fn ui_system(
                 hud(ctx, p, w);
                 end_panel(ctx, p, w);
                 if p.touch_seen {
-                    touch_overlay(ctx, w, &touches);
+                    touch_overlay(ctx, w, &touches, p);
                     touch_buttons(ctx, p);
+                } else {
+                    skill_bar(ctx, p, w);
                 }
             }
         }
@@ -349,40 +351,41 @@ fn touch_buttons(ctx: &egui::Context, p: &mut Platform) {
         });
 }
 
-/// The virtual sticks and dash button.
-fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches) {
-    use crate::input::{DASH_RADIUS, STICK_RADIUS, TouchRole, dash_button, touch_roles};
+/// The virtual sticks, and the action buttons with their cooldowns.
+fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches, p: &Platform) {
+    use crate::input::{STICK_RADIUS, TouchRole, touch_buttons, touch_roles};
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::new("touch"),
     ));
     let ring = Color32::from_rgba_unmultiplied(255, 255, 255, 50);
-    let knob = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
-    let roles = touch_roles(touches, window);
-    let dash_down = roles.iter().any(|r| matches!(r, TouchRole::Dash));
-    let d = dash_button(window);
-    painter.circle(
-        egui::pos2(d.x, d.y),
-        DASH_RADIUS,
-        if dash_down {
-            knob
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 25)
-        },
-        Stroke::new(2.0, ring),
-    );
-    painter.text(
-        egui::pos2(d.x, d.y),
-        Align2::CENTER_CENTER,
-        "DASH",
-        FontId::proportional(15.0),
-        knob,
-    );
+    let bar = p.sim.as_ref().and_then(|s| s.skills);
+    let skills: Vec<Skill> = bar
+        .map(|b| b.skills[..b.count as usize].to_vec())
+        .unwrap_or_default();
+    let bits: Vec<u16> = skills.iter().map(|s| s.button).collect();
+    let pads = touch_buttons(window, &bits);
+    let roles = touch_roles(touches, window, &pads);
+    for pad in &pads {
+        let down = roles
+            .iter()
+            .any(|r| matches!(r, TouchRole::Button(b) if *b == pad.bit));
+        let skill = skills.iter().find(|s| s.button == pad.bit);
+        let label = skill.map(|s| s.name().to_owned()).unwrap_or("Dash".into());
+        skill_disc(
+            &painter,
+            egui::pos2(pad.centre.x, pad.centre.y),
+            pad.radius,
+            skill,
+            &label,
+            down,
+        );
+    }
     for role in roles {
         let (origin, at, color) = match role {
             TouchRole::Move { origin, at } => (origin, at, c32(OUTLINE_SELF)),
             TouchRole::Aim { origin, at } => (origin, at, c32(OUTLINE_ENEMY)),
-            TouchRole::Dash => continue,
+            TouchRole::Button(_) => continue,
         };
         let off = (at - origin).clamp_length_max(STICK_RADIUS);
         painter.circle_stroke(
@@ -394,6 +397,192 @@ fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches) {
             egui::pos2(origin.x + off.x, origin.y + off.y),
             26.0,
             color.linear_multiply(0.5),
+        );
+    }
+}
+
+/// How far through its cooldown a skill is: 1 when ready.
+fn readiness(s: &Skill) -> f32 {
+    if s.cooldown == 0 || s.cooldown_max == 0 {
+        1.0
+    } else {
+        1.0 - s.cooldown as f32 / s.cooldown_max as f32
+    }
+}
+
+/// Seconds left on a cooldown, as shown on a button.
+fn seconds_left(s: &Skill) -> String {
+    let secs = s.cooldown as f32 / mehfil_abi::TICK_HZ as f32;
+    if secs < 1.0 {
+        format!("{secs:.1}")
+    } else {
+        format!("{}", secs.ceil() as u32)
+    }
+}
+
+/// A round touch button: a ring that fills as the cooldown runs out.
+fn skill_disc(
+    painter: &egui::Painter,
+    c: egui::Pos2,
+    r: f32,
+    skill: Option<&Skill>,
+    label: &str,
+    down: bool,
+) {
+    let color = skill.map(|s| c32(s.color)).unwrap_or(Color32::WHITE);
+    let ready = skill.map(readiness).unwrap_or(1.0);
+    let fill = if down {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+    } else if skill.is_some_and(|s| s.active > 0) {
+        color.gamma_multiply(0.35)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 17, 23, 110)
+    };
+    painter.circle(c, r, fill, Stroke::new(2.0, color.gamma_multiply(0.25)));
+    arc(
+        painter,
+        c,
+        r - 2.0,
+        ready,
+        Stroke::new(
+            4.0,
+            color.gamma_multiply(if ready >= 1.0 { 0.9 } else { 0.55 }),
+        ),
+    );
+    let text = Color32::from_rgba_unmultiplied(255, 255, 255, if ready >= 1.0 { 210 } else { 120 });
+    match skill.filter(|s| s.cooldown > 0) {
+        Some(s) => {
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                seconds_left(s),
+                bold(r * 0.55),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            // Sized to sit inside the ring, whatever the name.
+            let chars = label.chars().count().max(1) as f32;
+            let size = (r * 1.6 / (chars * 0.56)).min(if r < 45.0 { 13.0 } else { 15.0 });
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(size),
+                text,
+            );
+        }
+    }
+}
+
+/// An arc from the top, clockwise, covering `frac` of a full turn.
+fn arc(painter: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, stroke: Stroke) {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac <= 0.0 {
+        return;
+    }
+    let steps = (48.0 * frac).ceil().max(2.0) as usize;
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * frac * i as f32 / steps as f32;
+            c + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, stroke));
+}
+
+/// Desktop: a row of skill slots at the bottom left, with their keys and
+/// cooldowns.
+fn skill_bar(ctx: &egui::Context, p: &Platform, window: &Window) {
+    let Some(bar) = p.sim.as_ref().and_then(|s| s.skills) else {
+        return;
+    };
+    if bar.count == 0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("skills"),
+    ));
+    let scale = (window.height() / 900.0).clamp(0.8, 1.6);
+    let size = 62.0 * scale;
+    let gap = 10.0 * scale;
+    let margin = 18.0;
+    let top = window.height() - margin - size;
+    for (i, s) in bar.skills[..bar.count as usize].iter().enumerate() {
+        let min = egui::pos2(margin + i as f32 * (size + gap), top);
+        let rect = egui::Rect::from_min_size(min, egui::vec2(size, size));
+        let color = c32(s.color);
+        let ready = readiness(s);
+        let rounding = 12.0 * scale;
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(15, 17, 23, 200),
+        );
+        if s.active > 0 {
+            painter.rect_filled(rect, rounding, color.gamma_multiply(0.3));
+        }
+        if ready < 1.0 {
+            // The part still cooling down, shrinking from the top.
+            let cool = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.max.x, rect.min.y + rect.height() * (1.0 - ready)),
+            );
+            painter.rect_filled(
+                cool,
+                rounding,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
+        }
+        let border = if ready >= 1.0 {
+            Stroke::new(2.5, color)
+        } else {
+            Stroke::new(1.5, color.gamma_multiply(0.4))
+        };
+        painter.rect_stroke(rect, rounding, border, egui::StrokeKind::Inside);
+        let slot = mehfil_abi::buttons::SKILLS
+            .iter()
+            .position(|&b| b == s.button)
+            .unwrap_or(i);
+        let key = if p.pad_seen {
+            crate::input::SKILL_PAD_LABELS
+                .get(slot)
+                .copied()
+                .unwrap_or("")
+        } else {
+            crate::input::SKILL_KEYS
+                .get(slot)
+                .map(|k| k.1)
+                .unwrap_or("")
+        };
+        painter.text(
+            rect.min + egui::vec2(7.0, 5.0) * scale,
+            Align2::LEFT_TOP,
+            key,
+            bold(12.0 * scale),
+            MUTED,
+        );
+        if s.cooldown > 0 {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                seconds_left(s),
+                bold(20.0 * scale),
+                Color32::WHITE,
+            );
+        }
+        painter.text(
+            egui::pos2(rect.center().x, rect.max.y - 6.0 * scale),
+            Align2::CENTER_BOTTOM,
+            s.name(),
+            FontId::proportional(11.0 * scale),
+            if ready >= 1.0 {
+                Color32::from_gray(230)
+            } else {
+                MUTED
+            },
         );
     }
 }

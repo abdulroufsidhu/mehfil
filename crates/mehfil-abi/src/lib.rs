@@ -23,6 +23,7 @@
 //! | export                      | signature            | purpose |
 //! |-----------------------------|----------------------|---------|
 //! | `mehfil_result`             | `(local: u32) -> u32`| pointer to a [`MatchResult`] for `local`; read every frame, never during rollback |
+//! | `mehfil_skills`             | `(local: u32) -> u32`| pointer to a [`SkillBar`] for `local`: the platform draws the cooldowns and the touch buttons |
 //!
 //! A mode whose manifest entry sets `scores = true` has its results kept by
 //! the platform as a high-score table, so games need no storage of their own.
@@ -47,10 +48,58 @@ pub const TICK_HZ: u32 = 60;
 pub const MAX_PLAYERS: usize = 8;
 
 /// Button bits in [`Input::buttons`].
+///
+/// The skill buttons are mapped by the platform: keyboard Space/Q/E/R,
+/// gamepad A/X/Y/B, and on-screen buttons on touch screens (only those a
+/// game lists in its [`SkillBar`]).
 pub mod buttons {
     pub const FIRE: u16 = 1 << 0;
+    /// The first skill button.
     pub const DASH: u16 = 1 << 1;
     pub const ALT: u16 = 1 << 2;
+    pub const SKILL_1: u16 = DASH;
+    pub const SKILL_2: u16 = ALT;
+    pub const SKILL_3: u16 = 1 << 3;
+    pub const SKILL_4: u16 = 1 << 4;
+    /// Every skill button, in slot order.
+    pub const SKILLS: [u16; 4] = [SKILL_1, SKILL_2, SKILL_3, SKILL_4];
+}
+
+/// Most skills a [`SkillBar`] lists.
+pub const MAX_SKILLS: usize = 4;
+
+/// One skill and its cooldown. 32 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct Skill {
+    /// The [`buttons`] bit that uses it.
+    pub button: u16,
+    /// Ticks until it can be used again; 0 when ready.
+    pub cooldown: u16,
+    /// Full cooldown in ticks, to draw how far along it is.
+    pub cooldown_max: u16,
+    /// Non-zero while its effect lasts.
+    pub active: u16,
+    /// 0xRRGGBBAA.
+    pub color: u32,
+    /// UTF-8, zero-padded.
+    pub name: [u8; 20],
+}
+
+impl Skill {
+    pub fn name(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(20);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+/// The skills shown for one player, from the optional `mehfil_skills`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct SkillBar {
+    pub count: u32,
+    pub _pad: u32,
+    pub skills: [Skill; MAX_SKILLS],
 }
 
 /// One player's input for one tick. This is the only game data that crosses
@@ -249,4 +298,5 @@ const _: () = {
     assert!(core::mem::size_of::<TextCmd>() == 80);
     assert!(core::mem::size_of::<FrameHeader>() == 32);
     assert!(core::mem::size_of::<MatchResult>() == 16);
+    assert!(core::mem::size_of::<Skill>() == 32);
 };
