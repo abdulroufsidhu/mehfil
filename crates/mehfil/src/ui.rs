@@ -371,7 +371,7 @@ fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches, p: &Pl
             .iter()
             .any(|r| matches!(r, TouchRole::Button(b) if *b == pad.bit));
         let skill = skills.iter().find(|s| s.button == pad.bit);
-        let label = skill.map(|s| s.name().to_owned()).unwrap_or("DASH".into());
+        let label = skill.map(|s| s.name().to_owned()).unwrap_or("Dash".into());
         skill_disc(
             &painter,
             egui::pos2(pad.centre.x, pad.centre.y),
@@ -461,11 +461,13 @@ fn skill_disc(
             );
         }
         None => {
-            let size = if r < 45.0 { 11.0 } else { 14.0 };
+            // Sized to sit inside the ring, whatever the name.
+            let chars = label.chars().count().max(1) as f32;
+            let size = (r * 1.6 / (chars * 0.56)).min(if r < 45.0 { 13.0 } else { 15.0 });
             painter.text(
                 c,
                 Align2::CENTER_CENTER,
-                label.to_uppercase(),
+                label,
                 FontId::proportional(size),
                 text,
             );
