@@ -42,6 +42,9 @@ pub struct SimStats {
     pub resimulated: u64,
     pub last_step_ms: f32,
     pub worst_tick_ms: f32,
+    /// Total time spent in ticks, and how many: for the average.
+    pub total_tick_ms: f64,
+    pub ticks: u64,
     pub desyncs: u32,
     pub status: String,
 }
@@ -212,6 +215,8 @@ impl Sim {
             }
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.stats.worst_tick_ms = self.stats.worst_tick_ms.max(ms);
+            self.stats.total_tick_ms += ms as f64;
+            self.stats.ticks += 1;
         }
         if ticks == 4 {
             // Too far behind (e.g. the window was dragged): drop the backlog.

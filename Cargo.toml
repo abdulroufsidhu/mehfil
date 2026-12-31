@@ -16,16 +16,56 @@ wasmi = "2.0"
 serde = { version = "1", features = ["derive"] }
 
 [profile.release]
-lto = "thin"
+# Small download: optimise for size, with whole-program LTO. The hot paths
+# (the game interpreter, simulation, rollback, networking, ECS, maths) stay
+# optimised for speed; measured on a 2000-zombie swarm, tick times match a
+# full-speed build while the binary is a third smaller.
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+opt-level = "s"
+
+[profile.release.package.wasmi]
+opt-level = 3
+
+[profile.release.package.wasmi_core]
+opt-level = 3
+
+[profile.release.package.wasmi_ir]
+opt-level = 3
+
+[profile.release.package.wasmi_collections]
+opt-level = 3
+
+[profile.release.package.mehfil]
+opt-level = 3
+
+[profile.release.package.mehfil-net]
+opt-level = 3
+
+[profile.release.package.mehfil-abi]
+opt-level = 3
+
+[profile.release.package.ggrs]
+opt-level = 3
+
+[profile.release.package.bevy_ecs]
+opt-level = 3
+
+[profile.release.package.glam]
+opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2
 
 # Extensions: optimise even in dev builds, the interpreter is slow enough.
 [profile.dev.package.mehfil-shooter]
+opt-level = 3
+
+# Games run every tick in the interpreter: always for speed, whatever the
+# platform's own release setting is.
+[profile.release.package.mehfil-shooter]
 opt-level = 3
 
 # The web version: optimised for download size rather than speed.

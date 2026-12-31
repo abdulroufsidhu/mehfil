@@ -48,8 +48,19 @@ xtask                packaging: `cargo xtask dist|catalog|apk|web|ios`
 * **A launcher for the couch.** Library, game page, lobby, settings and a
   "Get games" page, sized for touch and fully usable with a gamepad (D-pad or
   left stick to move, A to select, B to go back) or the keyboard (arrow keys,
-  Enter, Esc). Sizes follow the window height, so phones get the same layout.
-  Font: Inter (SIL OFL 1.1, `crates/mehfil/assets/fonts`).
+  Enter, Esc). Font: Inter (SIL OFL 1.1, `crates/mehfil/assets/fonts`).
+* **Layouts by window size.** `SizeClass` picks *Regular* (desktop, tablets),
+  *Compact* (short and wide: phones in landscape) or *Narrow* (portrait, thin
+  windows) from the window's size in points. In Regular and Compact the home
+  screen fits the window exactly: the games row is sized first and the hero
+  panel takes what is left, dropping its tags and then its description when
+  space runs out. Narrow is one column whose hero is at most half the screen.
+  On touch screens every control is at least 40 dp tall.
+* **Small builds.** Only the Bevy parts Mehfil uses are compiled (window,
+  input, gamepads, 2D meshes; the menus are egui), egui's own fonts are left
+  out, and release builds optimise for size with whole-program LTO while the
+  hot paths (game interpreter, simulation, rollback, networking, ECS, maths)
+  stay optimised for speed. The Android APK is about 10 MiB.
 * **Networking runs on its own threads.** One receiver per link blocks on its
   socket, so pings are answered and inputs are queued the instant they land,
   independent of the frame rate; a timer thread sends beacons and pings.

@@ -90,6 +90,8 @@ pub struct Platform {
     pub store: store::Store,
     started_at: Instant,
     last_log: Instant,
+    /// Frames drawn since start, for the exit summary.
+    frames: u64,
 }
 
 impl Platform {
@@ -130,6 +132,7 @@ impl Platform {
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             started_at: Instant::now(),
             last_log: Instant::now(),
+            frames: 0,
         };
         p.select(selected);
         if let Some(m) = p.opts.mode {
@@ -397,12 +400,14 @@ fn net_system(mut p: NonSendMut<Platform>, mut exit: MessageWriter<AppExit>) {
         if p.started_at.elapsed().as_secs_f32() > secs {
             if let Some(sim) = &p.sim {
                 println!(
-                    "mehfil: exit frame={} rollbacks={} resimulated={} desyncs={} worst_tick_ms={:.2}",
+                    "mehfil: exit frame={} rollbacks={} resimulated={} desyncs={} worst_tick_ms={:.2} avg_tick_ms={:.3} fps={:.0}",
                     sim.stats.frame,
                     sim.stats.rollbacks,
                     sim.stats.resimulated,
                     sim.stats.desyncs,
-                    sim.stats.worst_tick_ms
+                    sim.stats.worst_tick_ms,
+                    sim.stats.total_tick_ms / sim.stats.ticks.max(1) as f64,
+                    p.frames as f32 / p.started_at.elapsed().as_secs_f32()
                 );
             }
             exit.write(AppExit::Success);
@@ -454,6 +459,7 @@ fn nav_system(
     mut stick: Local<(Option<launcher::Dir>, f32)>,
 ) {
     use launcher::Dir;
+    p.frames += 1;
     p.poll_store();
     let mut nav = launcher::NavInput::default();
     if p.screen == Screen::Playing {
