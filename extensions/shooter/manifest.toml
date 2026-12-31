@@ -1,7 +1,7 @@
 [game]
 id = "mehfil.shooter"
 name = "Shooter"
-version = "0.2.0"
+version = "0.3.0"
 abi = 1
 entry = "game.wasm"
 description = "Top-down twin-stick shooter. Blue is you, green your team, red the enemy."
@@ -15,7 +15,7 @@ max_players = 8
 [[modes]]
 id = 0
 name = "Horde"
-description = "Waves of zombies, three lives each. Power-ups drop from the fallen."
+description = "Waves of six kinds of zombie, three lives each. Guns and power-ups drop from the fallen."
 # The platform keeps a high-score table for this mode.
 scores = true
 stat_name = "Wave"

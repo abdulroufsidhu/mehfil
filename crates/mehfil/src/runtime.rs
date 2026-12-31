@@ -5,7 +5,7 @@
 //! to roll back and hashes to detect desyncs. The game cannot tell any of
 //! that is happening.
 
-use mehfil_abi::{DrawCmd, FrameHeader, InitConfig, InputFrame, MatchResult, TextCmd};
+use mehfil_abi::{DrawCmd, FrameHeader, InitConfig, InputFrame, MatchResult, SkillBar, TextCmd};
 use wasmi::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 use crate::extension::Extension;
@@ -25,6 +25,8 @@ pub struct GameVm {
     render: TypedFunc<u32, u32>,
     /// Optional: games without results have no high scores.
     result: Option<TypedFunc<u32, u32>>,
+    /// Optional: games without skills get the plain dash button.
+    skills: Option<TypedFunc<u32, u32>>,
     config_ptr: usize,
     inputs_ptr: usize,
     state: std::ops::Range<usize>,
@@ -153,6 +155,9 @@ impl GameVm {
             result: instance
                 .get_typed_func::<u32, u32>(&store, "mehfil_result")
                 .ok(),
+            skills: instance
+                .get_typed_func::<u32, u32>(&store, "mehfil_skills")
+                .ok(),
             store,
             memory,
             config_ptr,
@@ -210,6 +215,15 @@ impl GameVm {
         let f = self.result.as_ref()?;
         let ptr = f.call(&mut self.store, local).ok()?;
         read_pod(self.memory.data(&self.store), ptr as usize)
+    }
+
+    /// `local`'s skills and cooldowns, if the game reports them.
+    pub fn skills(&mut self, local: u32) -> Option<SkillBar> {
+        let f = self.skills.as_ref()?;
+        let ptr = f.call(&mut self.store, local).ok()?;
+        let mut bar: SkillBar = read_pod(self.memory.data(&self.store), ptr as usize)?;
+        bar.count = bar.count.min(mehfil_abi::MAX_SKILLS as u32);
+        Some(bar)
     }
 
     /// Asks the game to draw from `local` player's point of view.
@@ -338,6 +352,10 @@ mod tests {
             vm.step(&inputs(t, 2)).unwrap();
         }
         assert_eq!(a, vm.checksum(), "re-simulation diverged");
+        let bar = vm.skills(0).expect("the shooter reports skills");
+        assert_eq!(bar.count, 4);
+        assert_eq!(bar.skills[1].name(), "Grenade");
+        assert!(bar.skills.iter().all(|k| k.cooldown <= k.cooldown_max));
         let mid = vm.result(0).expect("the shooter reports results");
         assert_eq!(mid.over, 0);
         assert!(mid.score > 0, "kills should score: {mid:?}");
@@ -363,6 +381,119 @@ mod tests {
         assert!(vm.frame.texts.iter().any(|x| x.as_str() == "Game over"));
     }
 
+    /// Plays Horde with a simple kiting bot that sees only what is drawn,
+    /// and prints how far it gets: a check on the game's balance.
+    /// `cargo test --release -p mehfil balance_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn balance_probe() {
+        let Some(ext) = shooter() else { return };
+        for (label, smart) in [("idle", false), ("kiting bot", true)] {
+            for seed in [1, 2, 3] {
+                let mut vm = GameVm::load(&ext).unwrap();
+                vm.init(&InitConfig {
+                    seed,
+                    num_players: 1,
+                    mode: 0,
+                    teams: [0; 8],
+                    param: 300,
+                    _pad: 0,
+                })
+                .unwrap();
+                let mut t = 0u32;
+                let limit = 60 * 60 * 10;
+                while t < limit && vm.result(0).unwrap().over == 0 {
+                    let mut f = InputFrame::zeroed();
+                    f.connected = 1;
+                    if smart {
+                        f.inputs[0] = kite(&mut vm, t);
+                    }
+                    vm.step(&f).unwrap();
+                    t += 1;
+                }
+                let r = vm.result(0).unwrap();
+                println!(
+                    "{label:>10} seed {seed}: wave {:>2}  score {:>6}  lasted {:>4}s{}",
+                    r.stat,
+                    r.score,
+                    t / 60,
+                    if t >= limit { " (still alive)" } else { "" }
+                );
+            }
+        }
+    }
+
+    /// A bot that sees the drawn frame: aims at the nearest enemy, backs
+    /// away from crowds, and uses skills when they make sense.
+    fn kite(vm: &mut GameVm, t: u32) -> Input {
+        use mehfil_abi::{role, shape};
+        let frame = vm.render(0).unwrap();
+        let (cx, cy) = (frame.header.cam_x, frame.header.cam_y);
+        let enemies: Vec<(f32, f32)> = frame
+            .sprites
+            .iter()
+            .filter(|s| s.role == role::ENEMY && s.shape == shape::CIRCLE)
+            .map(|s| (s.x - cx, s.y - cy))
+            .collect();
+        let hp: u32 = frame
+            .texts
+            .iter()
+            .find_map(|x| {
+                x.as_str()
+                    .strip_prefix("HP ")?
+                    .split(' ')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(100);
+        let near = |r: f32| {
+            enemies
+                .iter()
+                .filter(|(x, y)| x * x + y * y < r * r)
+                .count()
+        };
+        let nearest = enemies
+            .iter()
+            .copied()
+            .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
+        // Away from everything close, weighted by closeness, plus a slow
+        // circle so the bot does not pin itself in a corner.
+        let (mut mx, mut my) = ((t as f32 * 0.01).cos() * 0.4, (t as f32 * 0.01).sin() * 0.4);
+        for &(x, y) in &enemies {
+            let d2 = (x * x + y * y).max(1.0);
+            if d2 < 450.0 * 450.0 {
+                mx -= x / d2 * 120.0;
+                my -= y / d2 * 120.0;
+            }
+        }
+        let mut held = 0;
+        if let Some((x, y)) = nearest {
+            let d = (x * x + y * y).sqrt();
+            if d < 70.0 {
+                held |= buttons::DASH;
+            }
+            if near(300.0) >= 5 {
+                held |= buttons::SKILL_2;
+            }
+            if near(200.0) >= 6 {
+                held |= buttons::SKILL_3;
+            }
+        }
+        if hp < 45 {
+            held |= buttons::SKILL_4;
+        }
+        let (ax, ay) = nearest.unwrap_or((300.0, 0.0));
+        let l = (mx * mx + my * my).sqrt().max(1.0);
+        Input {
+            move_x: (mx / l * 127.0) as i8,
+            move_y: (my / l * 127.0) as i8,
+            buttons: buttons::FIRE | held,
+            aim_x: ax.clamp(-30000.0, 30000.0) as i16,
+            aim_y: ay.clamp(-30000.0, 30000.0) as i16,
+        }
+    }
+
     fn inputs(t: u32, n: usize) -> InputFrame {
         let mut f = InputFrame::zeroed();
         for i in 0..n {
@@ -371,7 +502,10 @@ mod tests {
                 move_x: k as i8,
                 move_y: (-k / 2) as i8,
                 buttons: if t % 3 == 0 { buttons::FIRE } else { 0 }
-                    | if t % 97 == 0 { buttons::DASH } else { 0 },
+                    | if t % 97 == 0 { buttons::DASH } else { 0 }
+                    | if t % 211 == 0 { buttons::SKILL_2 } else { 0 }
+                    | if t % 401 == 0 { buttons::SKILL_3 } else { 0 }
+                    | if t % 613 == 0 { buttons::SKILL_4 } else { 0 },
                 aim_x: (k * 7) as i16,
                 aim_y: 300,
             };

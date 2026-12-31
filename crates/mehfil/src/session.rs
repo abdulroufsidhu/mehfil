@@ -61,6 +61,8 @@ pub struct Sim {
     pub param: u32,
     /// Set once the game reports the match over.
     pub outcome: Option<Outcome>,
+    /// The local player's skills, read after every update.
+    pub skills: Option<mehfil_abi::SkillBar>,
     accumulator: Duration,
     last: Option<Instant>,
 }
@@ -111,6 +113,7 @@ impl Sim {
             mode: setup.mode,
             param: setup.param,
             outcome: None,
+            skills: None,
             accumulator: Duration::ZERO,
             last: None,
         })
