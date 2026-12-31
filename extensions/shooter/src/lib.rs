@@ -2103,7 +2103,8 @@ pub extern "C" fn mehfil_render(local: u32) -> u32 {
             fx.x,
             fx.y,
             r,
-            with_alpha(fx.color, (k * 150.0) as u32),
+            // Faint, and fading fast: never hides what is underneath.
+            with_alpha(fx.color, (k * k * 80.0) as u32),
             role::NONE,
             9,
         );
