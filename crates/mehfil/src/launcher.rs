@@ -33,6 +33,7 @@ const ON_BLUE: Color32 = Color32::from_rgb(0x0b, 0x12, 0x20);
 pub const GREEN: Color32 = Color32::from_rgb(0x3d, 0xdc, 0x84);
 pub const RED: Color32 = Color32::from_rgb(0xff, 0x4d, 0x5e);
 const ZOMBIE: Color32 = Color32::from_rgb(0x7a, 0x3a, 0x42);
+const GOLD: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 const SELECTED_CARD: Color32 = Color32::from_rgb(0x1d, 0x26, 0x36);
 
 /// The launcher's pages while no game or lobby is open.
@@ -206,6 +207,19 @@ pub fn install_fonts(ctx: &egui::Context) {
     bold.extend(fallback);
     fonts.families.insert(FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
+}
+
+/// 12345 as "12,345".
+pub(crate) fn group_digits(v: u32) -> String {
+    let digits = v.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn regular(size: f32) -> FontId {
@@ -1408,14 +1422,39 @@ fn mode_cards(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension) {
                     bold(22.0 * s),
                     TEXT,
                 );
-                let g = ui.painter().layout(
+                // This device's best, for the setting that would be played.
+                let param = if selected { p.param } else { m.param_default };
+                let best = m
+                    .scores
+                    .then(|| p.scores.top(ext.id(), m.id, param).first())
+                    .flatten();
+                // The description gets the lines left above the best score.
+                let top = pad + 36.0 * s;
+                let bottom = if best.is_some() { 44.0 * s } else { pad };
+                let line_h = 15.0 * s * 1.25;
+                let rows = (((card_h - top - bottom) / line_h).floor() as usize).max(1);
+                let mut job = egui::text::LayoutJob::simple(
                     m.description.clone(),
                     regular(15.0 * s),
                     TEXT_2,
                     rect.width() - 2.0 * pad,
                 );
-                ui.painter()
-                    .galley(rect.min + vec2(pad, pad + 36.0 * s), g, TEXT_2);
+                job.wrap.max_rows = rows;
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(rect.min + vec2(pad, top), g, TEXT_2);
+                if let Some(best) = best {
+                    let mut text = format!("Best {}", group_digits(best.score));
+                    if let Some(n) = &m.stat_name {
+                        text += &format!(" · {n} {}", best.stat);
+                    }
+                    ui.painter().text(
+                        rect.left_bottom() + vec2(pad, -16.0 * s),
+                        Align2::LEFT_BOTTOM,
+                        text,
+                        bold(15.0 * s),
+                        GOLD,
+                    );
+                }
                 if v.focus.item(ui, &resp, false, s) {
                     pick = Some(m.id);
                 }

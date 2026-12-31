@@ -56,6 +56,11 @@ xtask                packaging: `cargo xtask dist|catalog|apk|web|ios`
   panel takes what is left, dropping its tags and then its description when
   space runs out. Narrow is one column whose hero is at most half the screen.
   On touch screens every control is at least 40 dp tall.
+* **High scores, kept by the platform.** A game may export `mehfil_result`
+  (see `mehfil-abi`); modes with `scores = true` in the manifest get a
+  per-device table (per mode and setting) shown on the mode card and at the
+  end of a match, saved in the data folder or the browser's local storage.
+  Games need no storage of their own and stay deterministic.
 * **Small builds.** Only the Bevy parts Mehfil uses are compiled (window,
   input, gamepads, 2D meshes; the menus are egui), egui's own fonts are left
   out, and release builds optimise for size with whole-program LTO while the

@@ -3825,6 +3825,7 @@ dependencies = [
  "sha2",
  "toml",
  "wasmi",
+ "web-sys",
  "web-time",
 ]
 

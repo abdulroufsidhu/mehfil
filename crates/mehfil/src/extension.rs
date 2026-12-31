@@ -65,6 +65,12 @@ pub struct Mode {
     pub param_default: u32,
     #[serde(default)]
     pub param_choices: Vec<u32>,
+    /// Keep a high-score table for this mode (the game reports results
+    /// through `mehfil_result`).
+    #[serde(default)]
+    pub scores: bool,
+    /// What the second number of a result means, such as "Wave".
+    pub stat_name: Option<String>,
 }
 
 /// Where an extension's files live.
@@ -209,7 +215,7 @@ pub fn user_extensions_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("extensions"))
 }
 
-fn data_dir() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     #[cfg(target_arch = "wasm32")]
     return None;
     #[cfg(target_os = "android")]

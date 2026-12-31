@@ -18,6 +18,15 @@
 //! | `mehfil_state`              | `() -> u64`          | `ptr << 32 \| len` of the simulation state region |
 //! | `mehfil_render`             | `(local: u32) -> u32`| pointer to a [`FrameHeader`] describing what to draw |
 //!
+//! ## Optional guest exports
+//!
+//! | export                      | signature            | purpose |
+//! |-----------------------------|----------------------|---------|
+//! | `mehfil_result`             | `(local: u32) -> u32`| pointer to a [`MatchResult`] for `local`; read every frame, never during rollback |
+//!
+//! A mode whose manifest entry sets `scores = true` has its results kept by
+//! the platform as a high-score table, so games need no storage of their own.
+//!
 //! ## Host imports (granted per capability)
 //!
 //! * module `mehfil` (always): `log(ptr, len)`
@@ -100,12 +109,33 @@ pub mod shape {
 }
 
 /// Where a [`TextCmd`] is anchored.
+///
+/// For every anchor but `WORLD`, a text's `x`/`y` are an offset from that
+/// screen point in points (+y down), scaled with the window like its size.
 pub mod anchor {
     pub const WORLD: u8 = 0;
     pub const TOP_LEFT: u8 = 1;
     pub const TOP_CENTER: u8 = 2;
     pub const TOP_RIGHT: u8 = 3;
     pub const CENTER: u8 = 4;
+    pub const BOTTOM_CENTER: u8 = 5;
+}
+
+/// How a match stands for one player, from the optional `mehfil_result`.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct MatchResult {
+    /// 0 while playing; 1 once the match is over and these numbers are
+    /// final. Set it only after the end has been stable for a moment
+    /// (half a second is plenty), so a rolled-back ending is never reported.
+    pub over: u32,
+    /// The player's score: what the high-score table ranks.
+    pub score: u32,
+    /// A second, game-defined number shown beside the score (the manifest's
+    /// `stat_name` labels it), such as the wave reached.
+    pub stat: u32,
+    /// 0 no winner in this mode, 1 won, 2 lost.
+    pub outcome: u32,
 }
 
 /// Top of the render output. Sprites and texts are arrays in guest memory.
@@ -218,4 +248,5 @@ const _: () = {
     assert!(core::mem::size_of::<DrawCmd>() == 32);
     assert!(core::mem::size_of::<TextCmd>() == 80);
     assert!(core::mem::size_of::<FrameHeader>() == 32);
+    assert!(core::mem::size_of::<MatchResult>() == 16);
 };

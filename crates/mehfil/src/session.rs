@@ -57,8 +57,22 @@ pub struct Sim {
     pub names: Vec<String>,
     pub stats: SimStats,
     pub ended: Option<String>,
+    pub mode: u32,
+    pub param: u32,
+    /// Set once the game reports the match over.
+    pub outcome: Option<Outcome>,
     accumulator: Duration,
     last: Option<Instant>,
+}
+
+/// The end of a match, as shown over the game.
+pub struct Outcome {
+    pub result: mehfil_abi::MatchResult,
+    /// Place in the high-score table, if it made it (0 is a new best).
+    pub rank: Option<usize>,
+    pub top: Vec<crate::scores::Entry>,
+    /// Label for `result.stat`.
+    pub stat_name: Option<String>,
 }
 
 pub struct Setup {
@@ -94,6 +108,9 @@ impl Sim {
             names: setup.names.clone(),
             stats: SimStats::default(),
             ended: None,
+            mode: setup.mode,
+            param: setup.param,
+            outcome: None,
             accumulator: Duration::ZERO,
             last: None,
         })
