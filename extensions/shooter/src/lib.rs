@@ -3,7 +3,13 @@
 //! Modes (see `manifest.toml`):
 //! * 0 — Horde: everyone together against waves of zombies. `param` caps how
 //!   many zombies are alive at once (the stress-test knob).
-//! * 1 — Team deathmatch.
+//! * 1 — Team deathmatch: first team to [`TDM_SCORE_LIMIT`] kills wins.
+//! * 2 — Swarm: Horde with the zombie count held at `param`, endless lives
+//!   and no power-ups. The performance stress test.
+//!
+//! Horde gives everyone [`START_LIVES`] lives; the match ends when nobody
+//! has any left. Power-ups appear on a timer and drop from zombies. Scores
+//! go to the platform through `mehfil_result`, which keeps the high scores.
 //!
 //! Everything that affects the simulation lives in [`State`]. The spatial grid
 //! and render buffers are scratch space rebuilt from the state every time.
@@ -11,8 +17,8 @@
 #![no_std]
 
 use mehfil_abi::{
-    DrawCmd, FrameHeader, InitConfig, Input, InputFrame, MAX_PLAYERS, Pcg32, TEXT_CAP, TextCmd,
-    anchor, buttons, role, shape,
+    DrawCmd, FrameHeader, InitConfig, Input, InputFrame, MAX_PLAYERS, MatchResult, Pcg32, TEXT_CAP,
+    TextCmd, anchor, buttons, role, shape,
 };
 
 // ---------------------------------------------------------------- tuning
@@ -44,11 +50,64 @@ const ZOMBIE_DMG: i32 = 8;
 const ZOMBIE_HIT_SHIELD: u32 = 20;
 pub const MAX_ZOMBIES: usize = 4096;
 
-#[allow(dead_code)] // the default branch everywhere below
 const MODE_HORDE: u32 = 0;
 const MODE_TDM: u32 = 1;
 /// Horde with the zombie count held at `param`: the performance stress test.
 const MODE_SWARM: u32 = 2;
+
+// Lives, scoring and the end of a match.
+const START_LIVES: u32 = 3;
+const MAX_LIVES: u32 = 9;
+const TDM_SCORE_LIMIT: u32 = 25;
+/// Kills less than this many ticks apart extend a combo.
+const COMBO_WINDOW: u32 = 120;
+/// Every this many kills in one combo add one to the multiplier.
+const COMBO_STEP: u32 = 10;
+const COMBO_MAX_MULT: u32 = 5;
+const ZOMBIE_POINTS: u32 = 10;
+const KILL_POINTS: u32 = 100;
+/// Times the wave number, to everyone still in when a wave is cleared.
+const WAVE_BONUS: u32 = 50;
+/// The end is reported only once it has held this long, so an ending that
+/// rollback takes back is never recorded.
+const OVER_SETTLE: u32 = 30;
+
+// Power-ups.
+const PICKUP_R: f32 = 16.0;
+const PICKUP_TTL: u32 = 15 * 60;
+const PICKUP_EVERY: u32 = 12 * 60;
+const PICKUP_DROP_CHANCE: f32 = 0.03;
+const MAX_PICKUPS: usize = 6;
+const POWER_TICKS: u32 = 8 * 60;
+const SHIELD_TICKS: u32 = 6 * 60;
+const MEDKIT_HP: i32 = 50;
+const RAPID_COOLDOWN: u32 = 3;
+const SPEED_BOOST: f32 = 1.45;
+/// Spread shot fans out by this angle (0.2 rad) on each side.
+const SPREAD_COS: f32 = 0.980_066_6;
+const SPREAD_SIN: f32 = 0.198_669_33;
+const TOAST_TICKS: u32 = 75;
+
+mod power {
+    pub const MEDKIT: u32 = 0;
+    pub const RAPID: u32 = 1;
+    pub const SPREAD: u32 = 2;
+    pub const SPEED: u32 = 3;
+    pub const SHIELD: u32 = 4;
+    pub const LIFE: u32 = 5;
+}
+const POWER_NAMES: [&[u8]; 6] = [
+    b"Medkit",
+    b"Rapid fire",
+    b"Spread shot",
+    b"Speed",
+    b"Shield",
+    b"Extra life",
+];
+const POWER_ICONS: [&[u8]; 6] = [b"+", b"R", b"S", b">", b"O", b"1UP"];
+const POWER_COLORS: [u32; 6] = [
+    0x4ade80ff, 0xfacc15ff, 0xfb923cff, 0x22d3eeff, 0xa78bfaff, 0xf472b6ff,
+];
 
 /// Axis-aligned walls: (center x, center y, half w, half h).
 const WALLS: [(f32, f32, f32, f32); 10] = [
@@ -85,6 +144,27 @@ struct Player {
     shield: u32,
     kills: u32,
     deaths: u32,
+    /// Lives left, counting the current one (Horde only).
+    lives: u32,
+    score: u32,
+    combo: u32,
+    combo_t: u32,
+    rapid_t: u32,
+    spread_t: u32,
+    speed_t: u32,
+    /// Shield power-up; `shield` is the short one after spawning or a bite.
+    bubble_t: u32,
+    toast_kind: u32,
+    toast_t: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Pickup {
+    x: f32,
+    y: f32,
+    kind: u32,
+    ttl: u32,
 }
 
 #[repr(C)]
@@ -126,6 +206,17 @@ struct State {
     wave_pause: u32,
     zombie_kills: u32,
     team_score: [u32; 2],
+    pickups: [Pickup; MAX_PICKUPS],
+    pickup_count: u32,
+    pickup_timer: u32,
+    /// 1 once the match has ended; the simulation then holds still.
+    over: u32,
+    over_tick: u32,
+    /// Winning team in Team deathmatch.
+    winner: u32,
+    /// Shows "Wave n cleared" while above zero.
+    banner_t: u32,
+    banner_bonus: u32,
 }
 
 const ZERO_PLAYER: Player = Player {
@@ -145,6 +236,22 @@ const ZERO_PLAYER: Player = Player {
     shield: 0,
     kills: 0,
     deaths: 0,
+    lives: 0,
+    score: 0,
+    combo: 0,
+    combo_t: 0,
+    rapid_t: 0,
+    spread_t: 0,
+    speed_t: 0,
+    bubble_t: 0,
+    toast_kind: 0,
+    toast_t: 0,
+};
+const ZERO_PICKUP: Pickup = Pickup {
+    x: 0.0,
+    y: 0.0,
+    kind: 0,
+    ttl: 0,
 };
 const ZERO_BULLET: Bullet = Bullet {
     x: 0.0,
@@ -179,6 +286,14 @@ static mut STATE: State = State {
     wave_pause: 0,
     zombie_kills: 0,
     team_score: [0; 2],
+    pickups: [ZERO_PICKUP; MAX_PICKUPS],
+    pickup_count: 0,
+    pickup_timer: 0,
+    over: 0,
+    over_tick: 0,
+    winner: 0,
+    banner_t: 0,
+    banner_bonus: 0,
 };
 
 // ---------------------------------------------------------------- scratch
@@ -312,8 +427,18 @@ pub extern "C" fn mehfil_init() {
     s.wave_pause = 90;
     s.zombie_kills = 0;
     s.team_score = [0; 2];
+    s.pickups = [ZERO_PICKUP; MAX_PICKUPS];
+    s.pickup_count = 0;
+    s.pickup_timer = 0;
+    s.over = 0;
+    s.over_tick = 0;
+    s.winner = 0;
+    s.banner_t = 0;
+    s.banner_bonus = 0;
+    let lives = if s.mode == MODE_HORDE { START_LIVES } else { 0 };
     for (i, p) in s.players.iter_mut().enumerate() {
         *p = ZERO_PLAYER;
+        p.lives = lives;
         p.aim_x = 1.0;
         p.team = if s.mode != MODE_TDM {
             0
@@ -331,6 +456,10 @@ pub extern "C" fn mehfil_step() {
     let frame = unsafe { *(&raw const INPUTS) };
     let s = state();
     s.tick = s.tick.wrapping_add(1);
+    if s.over != 0 {
+        return;
+    }
+    s.banner_t = s.banner_t.saturating_sub(1);
 
     for i in 0..s.num_players as usize {
         let connected = frame.connected & (1 << i) != 0;
@@ -351,6 +480,140 @@ pub extern "C" fn mehfil_step() {
         step_zombies(s);
         bullets_vs_zombies(s);
     }
+    if s.mode != MODE_SWARM {
+        step_pickups(s);
+    }
+    check_over(s);
+}
+
+/// Whether lives run out in this mode.
+fn limited_lives(s: &State) -> bool {
+    s.mode == MODE_HORDE
+}
+
+/// Dead with no lives left: watching until the match ends.
+fn is_out(s: &State, p: &Player) -> bool {
+    limited_lives(s) && p.alive == 0 && p.lives == 0
+}
+
+fn check_over(s: &mut State) {
+    let n = s.num_players as usize;
+    let ended = match s.mode {
+        MODE_TDM => {
+            if s.team_score[0] >= TDM_SCORE_LIMIT {
+                s.winner = 0;
+                true
+            } else if s.team_score[1] >= TDM_SCORE_LIMIT {
+                s.winner = 1;
+                true
+            } else {
+                false
+            }
+        }
+        MODE_HORDE => n > 0 && s.players[..n].iter().all(|p| is_out(s, p)),
+        _ => false,
+    };
+    if ended {
+        s.over = 1;
+        s.over_tick = s.tick;
+    }
+}
+
+/// Points for a kill by player `k`, multiplied by their combo.
+fn award_kill(s: &mut State, k: usize, base: u32) {
+    let p = &mut s.players[k];
+    p.combo = if p.combo_t > 0 { p.combo + 1 } else { 1 };
+    p.combo_t = COMBO_WINDOW;
+    p.score = p.score.saturating_add(base * combo_mult(p.combo));
+}
+
+fn combo_mult(combo: u32) -> u32 {
+    (1 + combo / COMBO_STEP).min(COMBO_MAX_MULT)
+}
+
+// ---------------------------------------------------------------- power-ups
+
+fn random_power(s: &mut State) -> u32 {
+    match s.rng.next_u32() % 100 {
+        0..=29 => power::MEDKIT,
+        30..=49 => power::RAPID,
+        50..=69 => power::SPREAD,
+        70..=84 => power::SPEED,
+        85..=94 => power::SHIELD,
+        _ if limited_lives(s) => power::LIFE,
+        _ => power::MEDKIT,
+    }
+}
+
+fn spawn_pickup(s: &mut State, x: f32, y: f32) {
+    if s.pickup_count as usize >= MAX_PICKUPS {
+        return;
+    }
+    let kind = random_power(s);
+    s.pickups[s.pickup_count as usize] = Pickup {
+        x,
+        y,
+        kind,
+        ttl: PICKUP_TTL,
+    };
+    s.pickup_count += 1;
+}
+
+/// A random open spot, away from walls.
+fn open_spot(s: &mut State) -> (f32, f32) {
+    for _ in 0..12 {
+        let x = s.rng.range(-HALF_W + 100.0, HALF_W - 100.0);
+        let y = s.rng.range(-HALF_H + 100.0, HALF_H - 100.0);
+        if !hits_wall(x, y, PICKUP_R + 30.0) {
+            return (x, y);
+        }
+    }
+    (0.0, -300.0)
+}
+
+fn step_pickups(s: &mut State) {
+    s.pickup_timer += 1;
+    if s.pickup_timer >= PICKUP_EVERY {
+        s.pickup_timer = 0;
+        if (s.pickup_count as usize) < MAX_PICKUPS {
+            let (x, y) = open_spot(s);
+            spawn_pickup(s, x, y);
+        }
+    }
+    let n = s.num_players as usize;
+    let mut i = 0;
+    while i < s.pickup_count as usize {
+        let pk = s.pickups[i];
+        let taker = (0..n).find(|&t| {
+            let p = &s.players[t];
+            p.alive == 1 && dist2(p.x, p.y, pk.x, pk.y) < sq(PLAYER_R + PICKUP_R)
+        });
+        if let Some(t) = taker {
+            apply_power(s, t, pk.kind);
+        }
+        let ttl = pk.ttl.saturating_sub(1);
+        if taker.is_some() || ttl == 0 {
+            s.pickup_count -= 1;
+            s.pickups[i] = s.pickups[s.pickup_count as usize];
+        } else {
+            s.pickups[i].ttl = ttl;
+            i += 1;
+        }
+    }
+}
+
+fn apply_power(s: &mut State, t: usize, kind: u32) {
+    let p = &mut s.players[t];
+    match kind {
+        power::MEDKIT => p.hp = (p.hp + MEDKIT_HP).min(PLAYER_HP),
+        power::RAPID => p.rapid_t = POWER_TICKS,
+        power::SPREAD => p.spread_t = POWER_TICKS,
+        power::SPEED => p.speed_t = POWER_TICKS,
+        power::SHIELD => p.bubble_t = SHIELD_TICKS,
+        _ => p.lives = (p.lives + 1).min(MAX_LIVES),
+    }
+    p.toast_kind = kind;
+    p.toast_t = TOAST_TICKS;
 }
 
 // ---------------------------------------------------------------- simulation
@@ -380,7 +643,11 @@ fn spawn_player(s: &mut State, i: usize) {
 }
 
 fn step_player(s: &mut State, i: usize, input: Input) {
+    s.players[i].toast_t = s.players[i].toast_t.saturating_sub(1);
     if s.players[i].alive == 0 {
+        if is_out(s, &s.players[i]) {
+            return;
+        }
         let p = &mut s.players[i];
         if p.respawn > 0 {
             p.respawn -= 1;
@@ -395,6 +662,11 @@ fn step_player(s: &mut State, i: usize, input: Input) {
     p.cooldown = p.cooldown.saturating_sub(1);
     p.dash_cd = p.dash_cd.saturating_sub(1);
     p.shield = p.shield.saturating_sub(1);
+    p.bubble_t = p.bubble_t.saturating_sub(1);
+    p.rapid_t = p.rapid_t.saturating_sub(1);
+    p.spread_t = p.spread_t.saturating_sub(1);
+    p.speed_t = p.speed_t.saturating_sub(1);
+    p.combo_t = p.combo_t.saturating_sub(1);
 
     let (mut mx, mut my) = (input.move_x as f32 / 127.0, input.move_y as f32 / 127.0);
     let len = sqrt(mx * mx + my * my);
@@ -428,8 +700,13 @@ fn step_player(s: &mut State, i: usize, input: Input) {
     } else {
         // Snappy acceleration: reach target velocity quickly, but not instantly.
         let k = 0.35;
-        p.vx += (mx * PLAYER_SPEED - p.vx) * k;
-        p.vy += (my * PLAYER_SPEED - p.vy) * k;
+        let speed = if p.speed_t > 0 {
+            PLAYER_SPEED * SPEED_BOOST
+        } else {
+            PLAYER_SPEED
+        };
+        p.vx += (mx * speed - p.vx) * k;
+        p.vy += (my * speed - p.vy) * k;
     }
 
     p.x += p.vx * DT;
@@ -439,23 +716,33 @@ fn step_player(s: &mut State, i: usize, input: Input) {
     p.y = y;
 
     if input.buttons & buttons::FIRE != 0 && p.cooldown == 0 {
-        p.cooldown = FIRE_COOLDOWN;
-        let (bx, by) = (
-            p.x + p.aim_x * (PLAYER_R + 6.0),
-            p.y + p.aim_y * (PLAYER_R + 6.0),
-        );
-        let (vx, vy) = (p.aim_x * BULLET_SPEED, p.aim_y * BULLET_SPEED);
-        if (s.bullet_count as usize) < MAX_BULLETS {
-            s.bullets[s.bullet_count as usize] = Bullet {
-                x: bx,
-                y: by,
-                vx,
-                vy,
-                owner: i as u32,
-                ttl: BULLET_TTL,
-            };
-            s.bullet_count += 1;
+        p.cooldown = if p.rapid_t > 0 {
+            RAPID_COOLDOWN
+        } else {
+            FIRE_COOLDOWN
+        };
+        let (x, y, ax, ay) = (p.x, p.y, p.aim_x, p.aim_y);
+        fire(s, i, x, y, ax, ay);
+        if s.players[i].spread_t > 0 {
+            // The same aim turned by ±0.2 rad.
+            let (c, sn) = (SPREAD_COS, SPREAD_SIN);
+            fire(s, i, x, y, ax * c - ay * sn, ax * sn + ay * c);
+            fire(s, i, x, y, ax * c + ay * sn, -ax * sn + ay * c);
         }
+    }
+}
+
+fn fire(s: &mut State, owner: usize, x: f32, y: f32, dx: f32, dy: f32) {
+    if (s.bullet_count as usize) < MAX_BULLETS {
+        s.bullets[s.bullet_count as usize] = Bullet {
+            x: x + dx * (PLAYER_R + 6.0),
+            y: y + dy * (PLAYER_R + 6.0),
+            vx: dx * BULLET_SPEED,
+            vy: dy * BULLET_SPEED,
+            owner: owner as u32,
+            ttl: BULLET_TTL,
+        };
+        s.bullet_count += 1;
     }
 }
 
@@ -482,7 +769,7 @@ fn step_bullets(s: &mut State) {
                 }
                 if dist2(p.x, p.y, b.x, b.y) < sq(PLAYER_R + BULLET_R) {
                     dead = true;
-                    if p.shield == 0 {
+                    if p.shield == 0 && p.bubble_t == 0 {
                         damage_player(s, t, BULLET_DMG_PLAYER, Some(b.owner as usize));
                     }
                     break;
@@ -506,10 +793,23 @@ fn damage_player(s: &mut State, t: usize, dmg: i32, by: Option<usize>) {
         p.alive = 0;
         p.respawn = RESPAWN_TICKS;
         p.deaths += 1;
+        p.combo = 0;
+        p.combo_t = 0;
+        p.rapid_t = 0;
+        p.spread_t = 0;
+        p.speed_t = 0;
+        p.bubble_t = 0;
+        if s.mode == MODE_HORDE {
+            p.lives = p.lives.saturating_sub(1);
+            if p.lives == 0 {
+                p.respawn = 0;
+            }
+        }
         if let Some(k) = by {
             s.players[k].kills += 1;
             let team = s.players[k].team as usize & 1;
             s.team_score[team] += 1;
+            award_kill(s, k, KILL_POINTS);
         }
     }
 }
@@ -523,6 +823,18 @@ fn step_waves(s: &mut State) {
         if s.wave_pause > 0 {
             s.wave_pause -= 1;
             return;
+        }
+        if s.wave > 0 && s.mode == MODE_HORDE {
+            // Wave cleared: a bonus for everyone still in.
+            let bonus = WAVE_BONUS * s.wave;
+            let np = s.num_players as usize;
+            for t in 0..np {
+                if !is_out(s, &s.players[t]) {
+                    s.players[t].score = s.players[t].score.saturating_add(bonus);
+                }
+            }
+            s.banner_t = 150;
+            s.banner_bonus = bonus;
         }
         s.wave += 1;
         let n = 20 + s.wave * s.wave * 15;
@@ -665,7 +977,11 @@ fn step_zombies(s: &mut State) {
         // Bite.
         for t in 0..np {
             let p = &s.players[t];
-            if p.alive == 1 && p.shield == 0 && dist2(p.x, p.y, nx, ny) < sq(PLAYER_R + ZOMBIE_R) {
+            if p.alive == 1
+                && p.shield == 0
+                && p.bubble_t == 0
+                && dist2(p.x, p.y, nx, ny) < sq(PLAYER_R + ZOMBIE_R)
+            {
                 s.players[t].shield = ZOMBIE_HIT_SHIELD;
                 damage_player(s, t, ZOMBIE_DMG, None);
             }
@@ -711,8 +1027,14 @@ fn bullets_vs_zombies(s: &mut State) {
             z.x += b.vx * 0.008;
             z.y += b.vy * 0.008;
             if z.hp <= 0 {
+                let (zx, zy) = (z.x, z.y);
                 s.players[b.owner as usize].kills += 1;
                 s.zombie_kills += 1;
+                award_kill(s, b.owner as usize, ZOMBIE_POINTS);
+                if s.mode == MODE_HORDE && s.rng.next_f32() < PICKUP_DROP_CHANCE {
+                    let (x, y) = push_out_of_walls(zx, zy, PICKUP_R);
+                    spawn_pickup(s, x, y);
+                }
             }
             s.bullet_count -= 1;
             s.bullets[i] = s.bullets[s.bullet_count as usize];
@@ -856,8 +1178,265 @@ fn num(buf: &mut [u8; 10], mut v: u32) -> &[u8] {
     &buf[i..]
 }
 
+/// Like [`num`], with thousands separators.
+fn big(buf: &mut [u8; 14], mut v: u32) -> &[u8] {
+    let mut i = buf.len();
+    let mut digits = 0;
+    loop {
+        if digits > 0 && digits % 3 == 0 {
+            i -= 1;
+            buf[i] = b',';
+        }
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        digits += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
 const WHITE: u32 = 0xf1f5f9ff;
 const DIM: u32 = 0x94a3b8ff;
+const GOLD: u32 = 0xfbbf24ff;
+
+fn hud(s: &State, out: &mut Out, me: Option<&Player>, my_team: u32) {
+    let (mut a, mut b, mut c, mut d) = ([0u8; 10], [0u8; 10], [0u8; 10], [0u8; 10]);
+    let mut big_buf = [0u8; 14];
+    let Some(p) = me else { return };
+
+    // Top left: health and lives (one line: touch buttons sit below it).
+    if p.alive == 1 {
+        let hp = num(&mut a, p.hp as u32);
+        if limited_lives(s) {
+            out.text(
+                anchor::TOP_LEFT,
+                0.0,
+                0.0,
+                26.0,
+                WHITE,
+                &[b"HP ", hp, b"   Lives ", num(&mut b, p.lives)],
+            );
+        } else {
+            out.text(anchor::TOP_LEFT, 0.0, 0.0, 26.0, WHITE, &[b"HP ", hp]);
+        }
+    }
+
+    // Top centre: the score, and how the match stands.
+    if s.mode == MODE_SWARM {
+        out.text(
+            anchor::TOP_CENTER,
+            0.0,
+            0.0,
+            24.0,
+            WHITE,
+            &[b"Swarm   Zombies ", num(&mut c, s.zombie_count)],
+        );
+    } else {
+        out.text(
+            anchor::TOP_CENTER,
+            0.0,
+            0.0,
+            30.0,
+            WHITE,
+            &[b"Score ", big(&mut big_buf, p.score)],
+        );
+        if s.mode == MODE_TDM {
+            let mine = if my_team == 1 { 1 } else { 0 };
+            out.text(
+                anchor::TOP_CENTER,
+                0.0,
+                38.0,
+                18.0,
+                DIM,
+                &[
+                    b"Us ",
+                    num(&mut c, s.team_score[mine]),
+                    b"  -  ",
+                    num(&mut d, s.team_score[1 - mine]),
+                    b" Them   (first to 25)",
+                ],
+            );
+        } else {
+            out.text(
+                anchor::TOP_CENTER,
+                0.0,
+                38.0,
+                18.0,
+                DIM,
+                &[
+                    b"Wave ",
+                    num(&mut c, s.wave),
+                    b"   Zombies ",
+                    num(&mut d, s.zombie_count + s.wave_left),
+                ],
+            );
+        }
+    }
+
+    // Top right: kills, and the combo while it runs.
+    let (mut e, mut f) = ([0u8; 10], [0u8; 10]);
+    out.text(
+        anchor::TOP_RIGHT,
+        0.0,
+        0.0,
+        22.0,
+        DIM,
+        &[
+            b"Kills ",
+            num(&mut e, p.kills),
+            b"  Deaths ",
+            num(&mut f, p.deaths),
+        ],
+    );
+    if p.combo_t > 0 && p.combo >= 3 && s.mode != MODE_SWARM {
+        let (mut g, mut h) = ([0u8; 10], [0u8; 10]);
+        let mult = combo_mult(p.combo);
+        let (sep, m): (&[u8], &[u8]) = if mult > 1 {
+            (b"   x", num(&mut h, mult))
+        } else {
+            (b"", b"")
+        };
+        out.text(
+            anchor::TOP_RIGHT,
+            0.0,
+            32.0,
+            22.0,
+            GOLD,
+            &[b"Combo ", num(&mut g, p.combo), sep, m],
+        );
+    }
+
+    // Bottom centre: power-ups running, each in its colour.
+    let timers = [
+        (power::RAPID, p.rapid_t),
+        (power::SPREAD, p.spread_t),
+        (power::SPEED, p.speed_t),
+        (power::SHIELD, p.bubble_t),
+    ];
+    let active = timers.iter().filter(|(_, t)| *t > 0).count();
+    let mut k = 0;
+    for &(kind, t) in &timers {
+        if t == 0 || p.alive == 0 {
+            continue;
+        }
+        let x = (k as f32 - (active as f32 - 1.0) / 2.0) * 190.0;
+        let mut secs = [0u8; 10];
+        out.text(
+            anchor::BOTTOM_CENTER,
+            x,
+            -48.0,
+            20.0,
+            POWER_COLORS[kind as usize],
+            &[
+                POWER_NAMES[kind as usize],
+                b" ",
+                num(&mut secs, t / mehfil_abi::TICK_HZ + 1),
+                b"s",
+            ],
+        );
+        k += 1;
+    }
+
+    // Centre: what is happening to me, or to the match.
+    if s.over != 0 {
+        let line: &[u8] = match s.mode {
+            MODE_TDM if s.winner == my_team => b"Your team wins!",
+            MODE_TDM => b"Your team lost",
+            _ => b"Game over",
+        };
+        out.text(anchor::CENTER, 0.0, -150.0, 48.0, WHITE, &[line]);
+    } else if is_out(s, p) {
+        out.text(
+            anchor::CENTER,
+            0.0,
+            -150.0,
+            30.0,
+            WHITE,
+            &[b"Out of lives - watching the others"],
+        );
+    } else if p.alive == 0 {
+        let secs = p.respawn / mehfil_abi::TICK_HZ + 1;
+        let (mut r, mut l) = ([0u8; 10], [0u8; 10]);
+        if limited_lives(s) {
+            out.text(
+                anchor::CENTER,
+                0.0,
+                0.0,
+                34.0,
+                WHITE,
+                &[
+                    b"Respawning in ",
+                    num(&mut r, secs),
+                    b"   (",
+                    num(&mut l, p.lives),
+                    if p.lives == 1 {
+                        b" life left)"
+                    } else {
+                        b" lives left)"
+                    },
+                ],
+            );
+        } else {
+            out.text(
+                anchor::CENTER,
+                0.0,
+                0.0,
+                34.0,
+                WHITE,
+                &[b"Respawning in ", num(&mut r, secs)],
+            );
+        }
+    }
+    if s.banner_t > 0 && s.over == 0 {
+        let (mut w, mut bb) = ([0u8; 10], [0u8; 14]);
+        out.text(
+            anchor::CENTER,
+            0.0,
+            -220.0,
+            30.0,
+            GOLD,
+            &[
+                b"Wave ",
+                num(&mut w, s.wave.saturating_sub(1)),
+                b" cleared   +",
+                big(&mut bb, s.banner_bonus),
+            ],
+        );
+    }
+}
+
+static mut RESULT: MatchResult = MatchResult {
+    over: 0,
+    score: 0,
+    stat: 0,
+    outcome: 0,
+};
+
+/// How the match stands for `local`, for the platform's high scores. Reads
+/// the state only, so it never affects the simulation.
+#[unsafe(no_mangle)]
+pub extern "C" fn mehfil_result(local: u32) -> u32 {
+    let s = state();
+    let r = unsafe { &mut *(&raw mut RESULT) };
+    *r = MatchResult::default();
+    if local < s.num_players {
+        let p = &s.players[local as usize];
+        r.score = p.score;
+        r.stat = if s.mode == MODE_TDM { p.kills } else { s.wave };
+        if s.over != 0 && s.tick.wrapping_sub(s.over_tick) >= OVER_SETTLE {
+            r.over = 1;
+            r.outcome = match s.mode {
+                MODE_TDM if s.winner == p.team => 1,
+                MODE_TDM => 2,
+                _ => 0,
+            };
+        }
+    }
+    r as *const MatchResult as u32
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mehfil_render(local: u32) -> u32 {
@@ -868,7 +1447,15 @@ pub extern "C" fn mehfil_render(local: u32) -> u32 {
     } else {
         None
     };
-    let (cam_x, cam_y) = me.map(|p| (p.x, p.y)).unwrap_or((0.0, 0.0));
+    // Out of lives: watch whoever is still playing.
+    let watched = match me {
+        Some(p) if is_out(s, p) => s.players[..s.num_players as usize]
+            .iter()
+            .find(|q| q.alive == 1)
+            .or(me),
+        _ => me,
+    };
+    let (cam_x, cam_y) = watched.map(|p| (p.x, p.y)).unwrap_or((0.0, 0.0));
     let my_team = me.map(|p| p.team).unwrap_or(u32::MAX);
     let cam_h = 1000.0;
 
@@ -907,6 +1494,44 @@ pub extern "C" fn mehfil_render(local: u32) -> u32 {
                 1,
             );
         }
+    }
+
+    for pk in &s.pickups[..s.pickup_count as usize] {
+        // Blink for the last three seconds.
+        if !out.visible(pk.x, pk.y, 40.0) || (pk.ttl < 180 && (s.tick / 6) % 2 == 0) {
+            continue;
+        }
+        let color = POWER_COLORS[pk.kind as usize % 6];
+        out.push(
+            shape::CIRCLE,
+            pk.x,
+            pk.y,
+            52.0,
+            52.0,
+            0.0,
+            (color & 0xffffff00) | 0x30,
+            role::NONE,
+            2,
+        );
+        out.push(
+            shape::RECT,
+            pk.x,
+            pk.y,
+            30.0,
+            30.0,
+            0.785_398_2 + s.tick as f32 * 0.04,
+            color,
+            role::NONE,
+            4,
+        );
+        out.text(
+            anchor::WORLD,
+            pk.x,
+            pk.y - 9.0,
+            15.0,
+            0x0f1117ff,
+            &[POWER_ICONS[pk.kind as usize % 6]],
+        );
     }
 
     for z in &s.zombies[..s.zombie_count as usize] {
@@ -956,6 +1581,31 @@ pub extern "C" fn mehfil_render(local: u32) -> u32 {
         } else {
             role::ENEMY
         };
+        if p.bubble_t > 0 && (p.bubble_t > 90 || (s.tick / 5) % 2 == 0) {
+            out.push(
+                shape::CIRCLE,
+                p.x,
+                p.y,
+                (PLAYER_R + 14.0) * 2.0,
+                (PLAYER_R + 14.0) * 2.0,
+                0.0,
+                0xa78bfa55,
+                role::NONE,
+                5,
+            );
+        }
+        if i == local && p.toast_t > 0 {
+            let k = p.toast_kind as usize % 6;
+            let rise = (TOAST_TICKS - p.toast_t) as f32 * 0.6;
+            out.text(
+                anchor::WORLD,
+                p.x,
+                p.y + PLAYER_R + 50.0 + rise,
+                20.0,
+                POWER_COLORS[k],
+                &[b"+ ", POWER_NAMES[k]],
+            );
+        }
         let blink = p.shield > 0 && (s.tick / 4) % 2 == 0;
         let fill = if blink { 0x475569ff } else { 0x262c3aff };
         let rot = libm::atan2f(p.aim_y, p.aim_x);
@@ -1019,84 +1669,7 @@ pub extern "C" fn mehfil_render(local: u32) -> u32 {
         }
     }
 
-    // HUD.
-    let (mut a, mut b, mut c) = ([0u8; 10], [0u8; 10], [0u8; 10]);
-    if let Some(p) = me {
-        if p.alive == 1 {
-            out.text(
-                anchor::TOP_LEFT,
-                0.0,
-                0.0,
-                26.0,
-                WHITE,
-                &[b"HP ", num(&mut a, p.hp as u32)],
-            );
-        } else {
-            let secs = p.respawn / mehfil_abi::TICK_HZ + 1;
-            out.text(
-                anchor::CENTER,
-                0.0,
-                0.0,
-                34.0,
-                WHITE,
-                &[b"Respawning in ", num(&mut a, secs)],
-            );
-        }
-        out.text(
-            anchor::TOP_RIGHT,
-            0.0,
-            0.0,
-            22.0,
-            DIM,
-            &[
-                b"Kills ",
-                num(&mut b, p.kills),
-                b"  Deaths ",
-                num(&mut c, p.deaths),
-            ],
-        );
-    }
-    let (mut d, mut e) = ([0u8; 10], [0u8; 10]);
-    if s.mode != MODE_TDM {
-        out.text(
-            anchor::TOP_CENTER,
-            0.0,
-            0.0,
-            24.0,
-            WHITE,
-            &if s.mode == MODE_SWARM {
-                [
-                    b"Swarm".as_slice(),
-                    b"   Zombies ",
-                    num(&mut e, s.zombie_count),
-                    b"",
-                ]
-            } else {
-                [
-                    b"Wave ".as_slice(),
-                    num(&mut d, s.wave),
-                    b"   Zombies ",
-                    num(&mut e, s.zombie_count + s.wave_left),
-                ]
-            },
-        );
-    } else {
-        let mine = if my_team == 1 { 1 } else { 0 };
-        out.text(
-            anchor::TOP_CENTER,
-            0.0,
-            0.0,
-            26.0,
-            WHITE,
-            &[
-                b"Us ",
-                num(&mut d, s.team_score[mine]),
-                b"  -  ",
-                num(&mut e, s.team_score[1 - mine]),
-                b" Them",
-            ],
-        );
-    }
+    hud(s, &mut out, me, my_team);
 
     let h = unsafe { &mut *(&raw mut HEADER) };
     *h = FrameHeader {

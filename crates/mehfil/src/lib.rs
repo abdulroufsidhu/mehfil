@@ -11,6 +11,7 @@ mod input;
 pub mod launcher;
 mod render;
 pub mod runtime;
+mod scores;
 mod session;
 pub mod store;
 mod ui;
@@ -88,6 +89,8 @@ pub struct Platform {
     pub last_view: Option<(Screen, launcher::Page)>,
     /// The game catalog and downloads.
     pub store: store::Store,
+    /// High scores of every game on this device.
+    pub scores: scores::Scores,
     started_at: Instant,
     last_log: Instant,
     /// Frames drawn since start, for the exit summary.
@@ -129,6 +132,7 @@ impl Platform {
             focus: launcher::Focus::default(),
             last_view: None,
             store: store::Store::new(),
+            scores: scores::Scores::load(),
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             started_at: Instant::now(),
             last_log: Instant::now(),
@@ -298,6 +302,78 @@ impl Platform {
         }
         self.lobby = Some(Lobby::join(found));
         self.screen = Screen::Lobby;
+    }
+
+    /// Records the match once the game says it is over.
+    fn check_result(&mut self) {
+        let Some(sim) = self.sim.as_mut() else { return };
+        if sim.outcome.is_some() {
+            return;
+        }
+        let Some(result) = sim.vm.result(sim.local as u32) else {
+            return;
+        };
+        if result.over == 0 {
+            return;
+        }
+        let (mode, param) = (sim.mode, sim.param);
+        let Some(ext) = self.exts.get(self.selected) else {
+            return;
+        };
+        let m = ext.mode(mode);
+        let keep = m.is_some_and(|m| m.scores) && !self.opts.bot;
+        let stat_name = m.and_then(|m| m.stat_name.clone());
+        let id = ext.id().to_owned();
+        let rank = if keep {
+            self.scores.record(
+                &id,
+                mode,
+                param,
+                scores::Entry {
+                    score: result.score,
+                    stat: result.stat,
+                    name: self.name.clone(),
+                    when: scores::now(),
+                },
+            )
+        } else {
+            None
+        };
+        eprintln!(
+            "mehfil: match over: score {} stat {} rank {rank:?}",
+            result.score, result.stat
+        );
+        let top = if keep {
+            self.scores.top(&id, mode, param).to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some(sim) = self.sim.as_mut() {
+            sim.outcome = Some(session::Outcome {
+                result,
+                rank,
+                top,
+                stat_name,
+            });
+        }
+    }
+
+    /// Whether the match can be restarted from its end screen: only alone,
+    /// since everyone in a shared match would have to agree.
+    pub fn can_replay(&self) -> bool {
+        self.sim
+            .as_ref()
+            .is_some_and(|s| !matches!(s.driver, session::Driver::P2P(_)))
+    }
+
+    /// Starts the same match again with the same mode and setting.
+    pub fn replay(&mut self) {
+        let Some((mode, param)) = self.sim.as_ref().map(|s| (s.mode, s.param)) else {
+            return;
+        };
+        self.mode = mode;
+        self.param = param;
+        self.play_solo();
     }
 
     pub fn leave(&mut self) {
@@ -603,6 +679,22 @@ fn play_system(
     }
     let Some(sim) = p.sim.as_mut() else { return };
     sim.update(input);
+    p.check_result();
+    let over = p.sim.as_ref().is_some_and(|s| s.outcome.is_some());
+    if over {
+        // The end panel takes the pointer: back to the system cursor.
+        p.crosshair = None;
+    }
+    // Not A: that is dash, and a player still mashing it would skip
+    // straight past their score.
+    let pad_start = gamepads
+        .iter()
+        .any(|g| g.just_pressed(GamepadButton::Start));
+    if over && p.can_replay() && (keys.just_pressed(KeyCode::Enter) || pad_start) {
+        p.replay();
+        return;
+    }
+    let Some(sim) = p.sim.as_mut() else { return };
     if let Some(reason) = sim.ended.clone() {
         p.notice = Some(format!("Game ended: {reason}"));
         eprintln!("mehfil: game ended: {reason}");

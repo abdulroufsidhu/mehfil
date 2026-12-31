@@ -5,7 +5,7 @@
 //! to roll back and hashes to detect desyncs. The game cannot tell any of
 //! that is happening.
 
-use mehfil_abi::{DrawCmd, FrameHeader, InitConfig, InputFrame, TextCmd};
+use mehfil_abi::{DrawCmd, FrameHeader, InitConfig, InputFrame, MatchResult, TextCmd};
 use wasmi::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 use crate::extension::Extension;
@@ -23,6 +23,8 @@ pub struct GameVm {
     init: TypedFunc<(), ()>,
     step: TypedFunc<(), ()>,
     render: TypedFunc<u32, u32>,
+    /// Optional: games without results have no high scores.
+    result: Option<TypedFunc<u32, u32>>,
     config_ptr: usize,
     inputs_ptr: usize,
     state: std::ops::Range<usize>,
@@ -148,6 +150,9 @@ impl GameVm {
             render: instance
                 .get_typed_func::<u32, u32>(&store, "mehfil_render")
                 .map_err(|e| format!("missing export mehfil_render: {e}"))?,
+            result: instance
+                .get_typed_func::<u32, u32>(&store, "mehfil_result")
+                .ok(),
             store,
             memory,
             config_ptr,
@@ -198,6 +203,13 @@ impl GameVm {
 
     pub fn checksum(&self) -> u128 {
         fnv1a(&self.memory.data(&self.store)[self.state.clone()]) as u128
+    }
+
+    /// How the match stands for `local`, if the game reports results.
+    pub fn result(&mut self, local: u32) -> Option<MatchResult> {
+        let f = self.result.as_ref()?;
+        let ptr = f.call(&mut self.store, local).ok()?;
+        read_pod(self.memory.data(&self.store), ptr as usize)
     }
 
     /// Asks the game to draw from `local` player's point of view.
@@ -291,6 +303,64 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../dist/extensions/mehfil.shooter");
         Extension::load(&dir).ok()
+    }
+
+    /// Power-ups, lives, scores and the end of a Horde match, through
+    /// rollback, and the result the platform records.
+    #[test]
+    fn horde_match_ends_and_reports() {
+        let Some(ext) = shooter() else {
+            eprintln!("skipped: run `cargo xtask dist` first");
+            return;
+        };
+        let cfg = InitConfig {
+            seed: 11,
+            num_players: 2,
+            mode: 0,
+            teams: [0; 8],
+            param: 100,
+            _pad: 0,
+        };
+        let mut vm = GameVm::load(&ext).unwrap();
+        vm.init(&cfg).unwrap();
+        // Long enough for timed power-ups (every 12 s) and a few waves.
+        for t in 0..1500 {
+            vm.step(&inputs(t, 2)).unwrap();
+        }
+        let mut snap = Vec::new();
+        vm.save_into(&mut snap);
+        for t in 1500..1800 {
+            vm.step(&inputs(t, 2)).unwrap();
+        }
+        let a = vm.checksum();
+        vm.restore(&snap);
+        for t in 1500..1800 {
+            vm.step(&inputs(t, 2)).unwrap();
+        }
+        assert_eq!(a, vm.checksum(), "re-simulation diverged");
+        let mid = vm.result(0).expect("the shooter reports results");
+        assert_eq!(mid.over, 0);
+        assert!(mid.score > 0, "kills should score: {mid:?}");
+
+        // Now stand still and stop shooting: three lives each run out.
+        let mut t = 1800;
+        let idle = {
+            let mut f = InputFrame::zeroed();
+            f.connected = 0b11;
+            f
+        };
+        while vm.result(0).unwrap().over == 0 {
+            vm.step(&idle).unwrap();
+            t += 1;
+            assert!(t < 1800 + 60 * 60 * 10, "the match never ended");
+        }
+        let end = vm.result(0).unwrap();
+        assert!(end.score >= mid.score && end.stat >= 1, "{end:?}");
+        // Once over, the match holds still.
+        vm.step(&idle).unwrap();
+        assert_eq!(vm.result(0).unwrap().score, end.score);
+        vm.render(0).unwrap();
+        assert!(vm.frame.texts.iter().any(|x| x.as_str() == "Game over"));
     }
 
     fn inputs(t: u32, n: usize) -> InputFrame {

@@ -13,6 +13,7 @@ use crate::{Platform, Screen};
 const ACCENT: Color32 = Color32::from_rgb(0x4f, 0x9d, 0xff);
 const MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
 const PANEL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x23);
+const GOLD: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 
 fn c32(c: u32) -> Color32 {
     Color32::from_rgba_unmultiplied((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
@@ -74,6 +75,7 @@ pub fn ui_system(
         Screen::Playing => {
             if let Ok(w) = windows.single() {
                 hud(ctx, p, w);
+                end_panel(ctx, p, w);
                 if p.touch_seen {
                     touch_overlay(ctx, w, &touches);
                     touch_buttons(ctx, p);
@@ -97,6 +99,156 @@ pub fn ui_system(
             });
     }
     Ok(())
+}
+
+/// The end of a match: score, high-score table, play again or leave.
+fn end_panel(ctx: &egui::Context, p: &mut Platform, window: &Window) {
+    let Some(o) = p.sim.as_ref().and_then(|s| s.outcome.as_ref()) else {
+        return;
+    };
+    let (w_px, h_px) = (window.width(), window.height());
+    let s = (h_px / 900.0).clamp(0.7, 2.0);
+    let width = (440.0 * s).min(w_px - 32.0);
+    let rows = if h_px < 600.0 { 3 } else { 5 };
+    let (result, rank, stat_name) = (o.result, o.rank, o.stat_name.clone());
+    let top: Vec<_> = o.top.iter().take(rows).cloned().collect();
+    let best = o.top.first().map(|e| e.score);
+    let replay = p.can_replay();
+    let touch = p.touch_seen;
+    let mut action = None;
+    egui::Area::new(egui::Id::new("end-panel"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2((w_px - width) / 2.0, h_px / 2.0 - 100.0 * s))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0x17, 0x1a, 0x23, 240))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x34, 0x3a, 0x4a)))
+                .corner_radius(18.0 * s)
+                .inner_margin(22.0 * s)
+                .show(ui, |ui| {
+                    ui.set_width(width - 44.0 * s);
+                    ui.spacing_mut().item_spacing.y = 8.0 * s;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(crate::launcher::group_digits(result.score))
+                                .font(bold(40.0 * s))
+                                .color(Color32::WHITE),
+                        );
+                        if let Some(name) = &stat_name {
+                            ui.add_space(8.0 * s);
+                            ui.label(
+                                RichText::new(format!("{name} {}", result.stat))
+                                    .font(FontId::proportional(18.0 * s))
+                                    .color(MUTED),
+                            );
+                        }
+                    });
+                    let (line, color) = match (rank, best) {
+                        (Some(0), _) => ("New high score!".to_owned(), GOLD),
+                        (Some(n), _) => (format!("#{} on this device", n + 1), ACCENT),
+                        (None, Some(b)) => {
+                            (format!("Best {}", crate::launcher::group_digits(b)), MUTED)
+                        }
+                        (None, None) => (String::new(), MUTED),
+                    };
+                    if !line.is_empty() {
+                        ui.label(RichText::new(line).font(bold(18.0 * s)).color(color));
+                    }
+                    if !top.is_empty() {
+                        ui.add_space(4.0 * s);
+                        for (i, e) in top.iter().enumerate() {
+                            let mine = rank == Some(i);
+                            let c = if mine {
+                                ACCENT
+                            } else {
+                                Color32::from_gray(210)
+                            };
+                            let font = if mine {
+                                bold(16.0 * s)
+                            } else {
+                                FontId::proportional(16.0 * s)
+                            };
+                            ui.horizontal(|ui| {
+                                let row = ui.available_width();
+                                let cell =
+                                    |ui: &mut egui::Ui, w: f32, text: String, right: bool| {
+                                        let layout = if right {
+                                            egui::Layout::right_to_left(egui::Align::Center)
+                                        } else {
+                                            egui::Layout::left_to_right(egui::Align::Center)
+                                        };
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(w, 22.0 * s),
+                                            layout,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(text)
+                                                            .font(font.clone())
+                                                            .color(c),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                            },
+                                        );
+                                    };
+                                cell(ui, row * 0.1, format!("{}", i + 1), false);
+                                cell(ui, row * 0.42, e.name.clone(), false);
+                                cell(ui, row * 0.24, crate::launcher::group_digits(e.score), true);
+                                let stat = match &stat_name {
+                                    Some(n) => format!("{n} {}", e.stat),
+                                    None => String::new(),
+                                };
+                                cell(ui, row * 0.2, stat, true);
+                            });
+                        }
+                    }
+                    ui.add_space(8.0 * s);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0 * s;
+                        let size = egui::vec2(150.0 * s, 46.0 * s);
+                        if replay {
+                            let b = egui::Button::new(
+                                RichText::new("Play again")
+                                    .font(bold(17.0 * s))
+                                    .color(Color32::from_rgb(0x0b, 0x12, 0x20)),
+                            )
+                            .fill(ACCENT)
+                            .min_size(size)
+                            .corner_radius(12.0 * s);
+                            if ui.add(b).clicked() {
+                                action = Some(true);
+                            }
+                        }
+                        let b = egui::Button::new(RichText::new("Leave").font(bold(17.0 * s)))
+                            .min_size(size)
+                            .corner_radius(12.0 * s);
+                        if ui.add(b).clicked() {
+                            action = Some(false);
+                        }
+                        if !touch {
+                            ui.label(
+                                RichText::new(if replay {
+                                    "Enter / Start: again   Esc: leave"
+                                } else {
+                                    "Esc: leave"
+                                })
+                                .font(FontId::proportional(13.0 * s))
+                                .color(MUTED),
+                            );
+                        }
+                    });
+                });
+        });
+    match action {
+        Some(true) => p.replay(),
+        Some(false) => p.leave(),
+        None => {}
+    }
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("bold".into()))
 }
 
 /// Draws the game's text commands, plus the platform's own status line.
@@ -126,7 +278,14 @@ fn hud(ctx: &egui::Context, p: &mut Platform, window: &Window) {
             anchor::TOP_LEFT => (egui::pos2(margin, margin), Align2::LEFT_TOP),
             anchor::TOP_CENTER => (egui::pos2(w_px / 2.0, margin), Align2::CENTER_TOP),
             anchor::TOP_RIGHT => (egui::pos2(w_px - margin, margin), Align2::RIGHT_TOP),
+            anchor::BOTTOM_CENTER => (egui::pos2(w_px / 2.0, h_px - margin), Align2::CENTER_BOTTOM),
             _ => (egui::pos2(w_px / 2.0, h_px / 2.0), Align2::CENTER_CENTER),
+        };
+        // Screen-anchored text may be offset from its anchor.
+        let pos = if t.anchor == anchor::WORLD {
+            pos
+        } else {
+            pos + egui::vec2(t.x, t.y) * scale
         };
         painter.text(
             pos,
