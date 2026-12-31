@@ -64,6 +64,11 @@ pub fn ui_system(
         *styled = true;
     }
     let p = &mut *p;
+    if !crate::launcher::fonts_ready(ctx) {
+        // Fonts take effect from the next frame; draw no text before then.
+        ctx.request_repaint();
+        return Ok(());
+    }
     match p.screen {
         Screen::Library | Screen::Lobby => crate::launcher::show(ctx, p),
         Screen::Playing => {
@@ -282,7 +287,7 @@ fn net_window(ctx: &egui::Context, p: &mut Platform) {
                         let live = path.alive();
                         let name = format!(
                             "{}{} {}",
-                            if best == Some(i) { "★ " } else { "" },
+                            if best == Some(i) { "» " } else { "" },
                             mesh.links()[path.link].name,
                             path.addr
                         );

@@ -168,9 +168,19 @@ impl Focus {
     }
 }
 
-/// Fonts: Inter, with egui's own fonts as fallback for other characters.
+/// True once [`install_fonts`] has taken effect (the frame after it ran).
+pub fn fonts_ready(ctx: &egui::Context) -> bool {
+    ctx.fonts(|f| {
+        f.definitions()
+            .families
+            .contains_key(&FontFamily::Name("bold".into()))
+    })
+}
+
+/// Fonts: Inter only (egui's own fonts are left out to keep the app small),
+/// for proportional and monospace text alike.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     fonts.font_data.insert(
         "inter".into(),
         egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.otf")).into(),
@@ -189,6 +199,9 @@ pub fn install_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "inter".into());
+    fonts
+        .families
+        .insert(FontFamily::Monospace, vec!["inter".to_owned()]);
     let mut bold = vec!["inter-semibold".to_owned()];
     bold.extend(fallback);
     fonts.families.insert(FontFamily::Name("bold".into()), bold);
@@ -204,19 +217,52 @@ fn bold(size: f32) -> FontId {
 }
 
 /// Draws the launcher for the library and lobby screens.
-pub fn show(ctx: &egui::Context, p: &mut Platform) {
-    // New fonts only take effect from the next frame.
-    let ready = ctx.fonts(|f| {
-        f.definitions()
-            .families
-            .contains_key(&FontFamily::Name("bold".into()))
-    });
-    if !ready {
-        ctx.request_repaint();
-        return;
+/// Which layout a window gets, by its size in points (dp on Android).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SizeClass {
+    /// Desktop windows and tablets: the full design.
+    Regular,
+    /// Short and wide, like a phone in landscape: everything tighter, so the
+    /// home screen still fits without scrolling.
+    Compact,
+    /// Portrait or thin windows: one column.
+    Narrow,
+}
+
+impl SizeClass {
+    pub fn of(w: f32, h: f32) -> Self {
+        if w < 640.0 || w < h * 0.95 {
+            Self::Narrow
+        } else if h < 600.0 {
+            Self::Compact
+        } else {
+            Self::Regular
+        }
     }
+
+    /// The design is drawn at 1280×800; this is how much to scale it.
+    fn scale(self, w: f32, h: f32) -> f32 {
+        match self {
+            Self::Regular => (h / 800.0).min(w / 1100.0).clamp(0.75, 1.5),
+            Self::Compact => (h / 560.0).clamp(0.62, 1.0),
+            Self::Narrow => (w / 720.0).clamp(0.62, 1.2),
+        }
+    }
+
+    /// Page padding: (sides, top, bottom).
+    fn padding(self, s: f32) -> (f32, f32, f32) {
+        match self {
+            Self::Regular => (32.0 * s, 28.0 * s, 24.0 * s),
+            Self::Compact => (24.0 * s, 16.0 * s, 14.0 * s),
+            Self::Narrow => (16.0 * s, 16.0 * s, 16.0 * s),
+        }
+    }
+}
+
+pub fn show(ctx: &egui::Context, p: &mut Platform) {
     let screen = ctx.content_rect();
-    let s = (screen.height() / 800.0).clamp(0.62, 1.5);
+    let class = SizeClass::of(screen.width(), screen.height());
+    let s = class.scale(screen.width(), screen.height());
     let typing = ctx.egui_wants_keyboard_input();
     let mut nav = p.nav;
     if typing {
@@ -263,26 +309,42 @@ pub fn show(ctx: &egui::Context, p: &mut Platform) {
     let mut ctx_ = View {
         s,
         focus: &mut focus,
+        class,
+        touch: p.touch_seen,
     };
+    let (pad_x, pad_top, pad_bottom) = class.padding(s);
+    let margin = egui::Margin {
+        left: pad_x as i8,
+        right: pad_x as i8,
+        top: pad_top as i8,
+        bottom: pad_bottom as i8,
+    };
+    // Home fits the window exactly (no scrolling) except in one column.
+    let fixed = key == (Screen::Library, Page::Home) && class != SizeClass::Narrow;
     root.scope_builder(UiBuilder::new().max_rect(top), |ui| {
         top_bar(ui, p, &mut ctx_)
     });
     root.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+        if fixed {
+            let inner = Rect::from_min_max(
+                content.min + vec2(pad_x, pad_top),
+                content.max - vec2(pad_x, pad_bottom),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+                home(ui, p, &mut ctx_, Some(inner.height()))
+            });
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt(("page", key.0 as u8, key.1 as u8))
             .auto_shrink(false)
             .show(ui, |ui| {
                 egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: (32.0 * s) as i8,
-                        right: (32.0 * s) as i8,
-                        top: (28.0 * s) as i8,
-                        bottom: (24.0 * s) as i8,
-                    })
+                    .inner_margin(margin)
                     .show(ui, |ui| match p.screen {
                         Screen::Lobby => lobby(ui, p, &mut ctx_),
                         _ => match p.page {
-                            Page::Home => home(ui, p, &mut ctx_),
+                            Page::Home => home(ui, p, &mut ctx_, None),
                             Page::Game => game_page(ui, p, &mut ctx_),
                             Page::Store => store(ui, p, &mut ctx_),
                             Page::Settings => settings(ui, p, &mut ctx_),
@@ -318,7 +380,13 @@ pub fn show(ctx: &egui::Context, p: &mut Platform) {
 struct View<'a> {
     s: f32,
     focus: &'a mut Focus,
+    class: SizeClass,
+    /// Touch screen: keep every control at least a finger tall.
+    touch: bool,
 }
+
+/// The smallest control height on touch screens, in points (dp).
+const MIN_TOUCH: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -331,6 +399,11 @@ enum Kind {
 /// A large rounded button. Returns true when activated.
 fn button(ui: &mut Ui, v: &mut View, size: Vec2, label: &str, kind: Kind, primary: bool) -> bool {
     let s = v.s;
+    let size = if v.touch {
+        vec2(size.x, size.y.max(MIN_TOUCH))
+    } else {
+        size
+    };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let (fill, fg, stroke, font, radius) = match kind {
@@ -450,13 +523,17 @@ fn top_bar(ui: &mut Ui, p: &mut Platform, v: &mut View) {
             ui.spacing_mut().item_spacing.x = 6.0 * s;
             let (logo, _) = ui.allocate_exact_size(vec2(30.0 * s, 30.0 * s), Sense::hover());
             rings(ui.painter(), logo.center(), 6.5 * s, 2.4 * s);
-            ui.add_space(4.0 * s);
-            ui.label(
-                egui::RichText::new("Mehfil")
-                    .font(bold(22.0 * s))
-                    .color(TEXT),
-            );
-            ui.add_space(24.0 * s);
+            // One column: the tabs need the room; logo, icons and avatar only.
+            let slim = v.class == SizeClass::Narrow;
+            if !slim {
+                ui.add_space(4.0 * s);
+                ui.label(
+                    egui::RichText::new("Mehfil")
+                        .font(bold(22.0 * s))
+                        .color(TEXT),
+                );
+            }
+            ui.add_space(if slim { 4.0 } else { 24.0 } * s);
             let in_library = p.screen == Screen::Library;
             for (label, page) in [
                 ("Library", Page::Home),
@@ -485,7 +562,11 @@ fn top_bar(ui: &mut Ui, p: &mut Platform, v: &mut View) {
                 ui.spacing_mut().item_spacing.x = 10.0 * s;
                 // Profile chip: opens settings.
                 let name = p.name.clone();
-                let w = text_width(ui, &name, bold(15.0 * s)) + 58.0 * s;
+                let w = if slim {
+                    40.0 * s
+                } else {
+                    text_width(ui, &name, bold(15.0 * s)) + 58.0 * s
+                };
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0 * s), Sense::click());
                 ui.painter().rect_filled(
                     r,
@@ -502,13 +583,15 @@ fn top_bar(ui: &mut Ui, p: &mut Platform, v: &mut View) {
                     .unwrap_or_default();
                 ui.painter()
                     .text(av, Align2::CENTER_CENTER, initial, bold(13.0 * s), TEXT);
-                ui.painter().text(
-                    pos2(av.x + 20.0 * s, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &name,
-                    bold(15.0 * s),
-                    TEXT,
-                );
+                if !slim {
+                    ui.painter().text(
+                        pos2(av.x + 20.0 * s, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &name,
+                        bold(15.0 * s),
+                        TEXT,
+                    );
+                }
                 if v.focus.item(ui, &resp, false, s) {
                     if p.screen == Screen::Lobby {
                         p.leave();
@@ -518,8 +601,15 @@ fn top_bar(ui: &mut Ui, p: &mut Platform, v: &mut View) {
 
                 // Connection chip.
                 let (label, ok) = connection_label(p);
-                let w = text_width(ui, &label, regular(14.0 * s)) + 46.0 * s;
-                let (r, _) = ui.allocate_exact_size(vec2(w, 36.0 * s), Sense::hover());
+                let w = if slim {
+                    40.0 * s
+                } else {
+                    text_width(ui, &label, regular(14.0 * s)) + 46.0 * s
+                };
+                let (r, chip) = ui.allocate_exact_size(vec2(w, 36.0 * s), Sense::hover());
+                if slim {
+                    chip.on_hover_text(&label);
+                }
                 ui.painter()
                     .rect_filled(r, CornerRadius::same((18.0 * s) as u8), SURFACE);
                 let icon = pos2(r.min.x + 20.0 * s, r.center().y + 3.0 * s);
@@ -531,13 +621,15 @@ fn top_bar(ui: &mut Ui, p: &mut Platform, v: &mut View) {
                         arc(ui.painter(), icon, rad * s, Stroke::new(2.0 * s, col));
                     }
                 }
-                ui.painter().text(
-                    pos2(r.min.x + 34.0 * s, r.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    regular(14.0 * s),
-                    TEXT_2,
-                );
+                if !slim {
+                    ui.painter().text(
+                        pos2(r.min.x + 34.0 * s, r.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        regular(14.0 * s),
+                        TEXT_2,
+                    );
+                }
             });
         },
     );
@@ -623,175 +715,254 @@ fn players_label(ext: &Extension) -> String {
     }
 }
 
-fn home(ui: &mut Ui, p: &mut Platform, v: &mut View) {
-    let s = v.s;
-    let gap = 24.0 * s;
-    let side = 340.0 * s;
-    let wide = ui.available_width() >= 1000.0 * s;
-    let left_w = if wide {
-        ui.available_width() - side - gap
-    } else {
-        ui.available_width()
-    };
+/// Height of the "YOUR GAMES" block: label, spacing and one row of tiles.
+fn games_block_height(s: f32) -> f32 {
+    13.0 * s * 1.5 + 12.0 * s + TILE.y * s
+}
 
-    let draw_left = |ui: &mut Ui, p: &mut Platform, v: &mut View| {
-        ui.set_width(left_w);
-        ui.spacing_mut().item_spacing.y = 22.0 * s;
-        if let Some(ext) = p.ext().cloned() {
-            hero(ui, p, v, &ext, left_w);
-        } else {
-            empty_library(ui, p, v, left_w);
-        }
-        library_row(ui, p, v);
+/// A game tile in the library row, before scaling.
+const TILE: Vec2 = vec2(220.0, 124.0);
+
+/// The home screen. With `fit_height` the layout fills exactly that height
+/// (side by side, nothing to scroll); without it, one scrolling column.
+fn home(ui: &mut Ui, p: &mut Platform, v: &mut View, fit_height: Option<f32>) {
+    let s = v.s;
+    let gap = if v.class == SizeClass::Compact {
+        16.0 * s
+    } else {
+        24.0 * s
     };
-    if wide {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.vertical(|ui| draw_left(ui, p, v));
+    let avail_w = ui.available_width();
+    let screen_h = ui.ctx().content_rect().height();
+    let has_games = !p.exts.is_empty();
+
+    match fit_height {
+        Some(h) => {
+            let side = if has_games {
+                (340.0 * s).min(avail_w * 0.34)
+            } else {
+                0.0
+            };
+            let left_w = if has_games {
+                avail_w - side - gap
+            } else {
+                avail_w
+            };
+            // The games row first; the hero gets whatever height is left.
+            let hero_h = (h - games_block_height(s) - gap).clamp(110.0, 440.0 * s);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.spacing_mut().item_spacing.y = gap;
+                    hero_or_empty(ui, p, v, left_w, hero_h);
+                    library_row(ui, p, v);
+                });
+                if has_games {
+                    ui.vertical(|ui| {
+                        ui.set_width(side);
+                        // A long list scrolls in its own column, not the page.
+                        egui::ScrollArea::vertical()
+                            .id_salt("nearby")
+                            .max_height(h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| nearby(ui, p, v));
+                    });
+                }
+            });
+        }
+        None => {
+            // One column: the hero takes at most half the screen, so the
+            // games row is always in view.
+            let hero_h = (screen_h * 0.5).clamp(170.0, 380.0 * s);
             ui.vertical(|ui| {
-                ui.set_width(side);
+                ui.spacing_mut().item_spacing.y = gap;
+                hero_or_empty(ui, p, v, avail_w, hero_h);
+                library_row(ui, p, v);
                 nearby(ui, p, v);
             });
-        });
-    } else {
-        ui.vertical(|ui| {
-            draw_left(ui, p, v);
-            ui.add_space(22.0 * s);
-            nearby(ui, p, v);
-        });
+        }
     }
 }
 
-fn empty_library(ui: &mut Ui, p: &mut Platform, v: &mut View, width: f32) {
+fn hero_or_empty(ui: &mut Ui, p: &mut Platform, v: &mut View, width: f32, height: f32) {
+    if let Some(ext) = p.ext().cloned() {
+        hero(ui, p, v, &ext, width, height);
+    } else {
+        empty_library(ui, p, v, width, height);
+    }
+}
+
+/// A text block cut to `rows` lines, ending in "…" if it was longer.
+fn clamped_text(ui: &mut Ui, text: &str, font: FontId, color: Color32, rows: usize) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, ui.available_width());
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = Some('…');
+    ui.add(egui::Label::new(job));
+}
+
+/// The panel at the top of home: art behind, text and buttons at the
+/// bottom left. What it shows adapts to its height: the tags go first, then
+/// the description, and the title shrinks, so it never overflows.
+struct Hero<'a> {
+    title: &'a str,
+    text: &'a str,
+    tags: Vec<String>,
+    primary: &'a str,
+    secondary: Option<&'a str>,
+}
+
+/// Draws a hero panel; returns which button was pressed (0 or 1).
+fn hero_panel(
+    ui: &mut Ui,
+    v: &mut View,
+    width: f32,
+    height: f32,
+    h: Hero,
+    art: impl FnOnce(&egui::Painter, Rect),
+) -> Option<u8> {
     let s = v.s;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 400.0 * s), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        CornerRadius::same((20.0 * s) as u8),
-        Color32::from_rgb(0x19, 0x1c, 0x25),
+    let bg = Color32::from_rgb(0x19, 0x1c, 0x25);
+    painter.rect_filled(rect, CornerRadius::same((20.0 * s) as u8), bg);
+    art(&painter, rect);
+    fade_left(&painter, rect, bg);
+
+    let pad = (40.0 * s).min(height * 0.11).max(12.0);
+    let inner = Rect::from_min_max(
+        rect.min + vec2(pad * 1.2, pad),
+        pos2(
+            (rect.min.x + pad * 1.2 + 440.0 * s).min(rect.max.x - pad),
+            rect.max.y - pad,
+        ),
     );
-    rings(
-        &painter,
-        rect.right_center() - vec2(width * 0.25, 10.0 * s),
-        46.0 * s,
-        9.0 * s,
-    );
-    let inner = Rect::from_min_size(
-        rect.min + vec2(40.0 * s, 40.0 * s),
-        vec2((460.0 * s).min(width - 80.0 * s), rect.height() - 80.0 * s),
-    );
+    let room = inner.height();
+    let button_h = if v.touch {
+        (56.0 * s).max(MIN_TOUCH)
+    } else {
+        56.0 * s
+    };
+    let gap = (14.0 * s).min(room * 0.06);
+    let title_size = (room * 0.22).clamp(20.0, 56.0 * s);
+    let text_size = (17.0 * s).max(12.0);
+    // Drop what doesn't fit, least important first.
+    let used = button_h + gap + title_size * 1.25;
+    let text_h = text_size * 1.35 * 2.0 + gap;
+    let tags_h = 26.0 * s + gap;
+    let show_text = used + text_h <= room;
+    let show_tags = show_text && used + text_h + tags_h <= room;
+
+    let mut pressed = None;
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::bottom_up(Align::Min)),
     );
     let ui = &mut child;
-    ui.spacing_mut().item_spacing.y = 14.0 * s;
-    let w = text_width(ui, "Get games", bold(18.0 * s)) + 72.0 * s;
-    if button(ui, v, vec2(w, 56.0 * s), "Get games", Kind::Primary, true) {
-        p.page = Page::Store;
-    }
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(
-                "Mehfil is the place your games live. Pick one to download; it takes a few seconds.",
-            )
-            .font(regular(17.0 * s))
-            .color(TEXT_2),
-        )
-        .wrap(),
+    ui.spacing_mut().item_spacing = vec2(12.0 * s, gap);
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(w, button_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0 * s;
+            let pw = (text_width(ui, h.primary, bold(18.0 * s)) + 72.0 * s).max(120.0 * s);
+            if button(ui, v, vec2(pw, button_h), h.primary, Kind::Primary, true) {
+                pressed = Some(0);
+            }
+            if let Some(label) = h.secondary {
+                let sw = text_width(ui, label, bold(17.0 * s)) + 48.0 * s;
+                if button(ui, v, vec2(sw, button_h), label, Kind::Secondary, false) {
+                    pressed = Some(1);
+                }
+            }
+        },
     );
+    if show_text {
+        ui.add_space(-gap * 0.4);
+        ui.allocate_ui_with_layout(
+            vec2(w, text_size * 1.35 * 2.0),
+            Layout::top_down(Align::Min),
+            |ui| clamped_text(ui, h.text, regular(text_size), TEXT_2, 2),
+        );
+    }
     ui.label(
-        egui::RichText::new("No games yet")
-            .font(bold(48.0 * s))
+        egui::RichText::new(h.title)
+            .font(bold(title_size))
             .color(TEXT),
     );
-}
-
-fn hero(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension, width: f32) {
-    let s = v.s;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 400.0 * s), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        CornerRadius::same((20.0 * s) as u8),
-        Color32::from_rgb(0x19, 0x1c, 0x25),
-    );
-    arena_art(&painter, rect);
-    fade_left(&painter, rect, Color32::from_rgb(0x19, 0x1c, 0x25));
-
-    let inner = Rect::from_min_size(
-        rect.min + vec2(40.0 * s, 40.0 * s),
-        vec2((420.0 * s).min(width - 80.0 * s), rect.height() - 80.0 * s),
-    );
-    let multiplayer = ext.multiplayer().is_some();
-    let can_host = multiplayer && p.mesh.is_some();
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::bottom_up(Align::Min)),
-    );
-    let mut draw = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing = vec2(12.0 * s, 14.0 * s);
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(
-            vec2(w, 56.0 * s),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0 * s;
-                if button(
-                    ui,
-                    v,
-                    vec2(140.0 * s, 56.0 * s),
-                    "Play",
-                    Kind::Primary,
-                    true,
-                ) {
-                    p.page = Page::Game;
-                }
-                if can_host {
-                    let w = text_width(ui, "Host a game", bold(17.0 * s)) + 48.0 * s;
-                    if button(
-                        ui,
-                        v,
-                        vec2(w, 56.0 * s),
-                        "Host a game",
-                        Kind::Secondary,
-                        false,
-                    ) {
-                        host(p);
-                    }
-                }
-            },
-        );
-        ui.add_space(-6.0 * s);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&ext.manifest.game.description)
-                    .font(regular(17.0 * s))
-                    .color(TEXT_2),
-            )
-            .wrap(),
-        );
-        ui.label(
-            egui::RichText::new(&ext.manifest.game.name)
-                .font(bold(56.0 * s))
-                .color(TEXT),
-        );
+    if show_tags && !h.tags.is_empty() {
         ui.allocate_ui_with_layout(
             vec2(w, 26.0 * s),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0 * s;
-                tag(ui, s, &players_label(ext));
-                if multiplayer {
-                    tag(ui, s, "Local multiplayer");
+                for t in &h.tags {
+                    tag(ui, s, t);
                 }
             },
         );
-    };
-    draw(&mut child);
+    }
+    pressed
+}
+
+fn empty_library(ui: &mut Ui, p: &mut Platform, v: &mut View, width: f32, height: f32) {
+    let s = v.s;
+    let pressed = hero_panel(
+        ui,
+        v,
+        width,
+        height,
+        Hero {
+            title: "No games yet",
+            text: "Mehfil is the place your games live. Pick one to download; it takes a few seconds.",
+            tags: Vec::new(),
+            primary: "Get games",
+            secondary: None,
+        },
+        |painter, rect| {
+            let r = (rect.height() * 0.13).min(46.0 * s);
+            rings(
+                painter,
+                rect.right_center() - vec2(rect.width() * 0.22, 0.0),
+                r,
+                r * 0.2,
+            );
+        },
+    );
+    if pressed == Some(0) {
+        p.page = Page::Store;
+    }
+}
+
+fn hero(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension, width: f32, height: f32) {
+    let multiplayer = ext.multiplayer().is_some();
+    let can_host = multiplayer && p.mesh.is_some();
+    let mut tags = vec![players_label(ext)];
+    if multiplayer {
+        tags.push("Local multiplayer".into());
+    }
+    let pressed = hero_panel(
+        ui,
+        v,
+        width,
+        height,
+        Hero {
+            title: &ext.manifest.game.name,
+            text: &ext.manifest.game.description,
+            tags,
+            primary: "Play",
+            secondary: can_host.then_some("Host a game"),
+        },
+        arena_art,
+    );
+    match pressed {
+        Some(0) => p.page = Page::Game,
+        Some(_) => host(p),
+        None => {}
+    }
 }
 
 fn tag(ui: &mut Ui, s: f32, text: &str) {
@@ -883,82 +1054,97 @@ fn library_row(ui: &mut Ui, p: &mut Platform, v: &mut View) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 12.0 * s;
         section_label(ui, s, "YOUR GAMES");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(16.0 * s, 16.0 * s);
-            let size = vec2(220.0 * s, 124.0 * s);
-            let mut pick = None;
-            for (i, ext) in p.exts.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                let painter = ui.painter_at(rect);
-                let r = CornerRadius::same((14.0 * s) as u8);
-                painter.rect_filled(rect, r, if resp.hovered() { SURFACE_HI } else { SURFACE });
-                rings(
-                    &painter,
-                    rect.min + vec2(150.0, 55.0) * s,
-                    11.0 * s,
-                    3.5 * s,
-                );
-                for (x, y) in [(195.0, 34.0), (200.0, 78.0)] {
-                    painter.circle(
-                        rect.min + vec2(x, y) * s,
-                        7.0 * s,
-                        ZOMBIE,
-                        Stroke::new(2.5 * s, RED),
+        // One row; more games than fit scroll sideways.
+        egui::ScrollArea::horizontal()
+            .id_salt("games-row")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(16.0 * s, 16.0 * s);
+                    let size = TILE * s;
+                    let mut pick = None;
+                    for (i, ext) in p.exts.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        let painter = ui.painter_at(rect);
+                        let r = CornerRadius::same((14.0 * s) as u8);
+                        painter.rect_filled(
+                            rect,
+                            r,
+                            if resp.hovered() { SURFACE_HI } else { SURFACE },
+                        );
+                        rings(
+                            &painter,
+                            rect.min + vec2(150.0, 55.0) * s,
+                            11.0 * s,
+                            3.5 * s,
+                        );
+                        for (x, y) in [(195.0, 34.0), (200.0, 78.0)] {
+                            painter.circle(
+                                rect.min + vec2(x, y) * s,
+                                7.0 * s,
+                                ZOMBIE,
+                                Stroke::new(2.5 * s, RED),
+                            );
+                        }
+                        painter.text(
+                            rect.left_bottom() + vec2(16.0, -14.0) * s,
+                            Align2::LEFT_BOTTOM,
+                            &ext.manifest.game.name,
+                            bold(17.0 * s),
+                            TEXT,
+                        );
+                        if i == p.selected {
+                            painter.rect_stroke(
+                                rect,
+                                r,
+                                Stroke::new(2.0 * s, BORDER),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if v.focus.item(ui, &resp, false, s) {
+                            pick = Some(i);
+                        }
+                    }
+                    if let Some(i) = pick {
+                        p.select(i);
+                        p.page = Page::Game;
+                    }
+                    // "Get more games" tile.
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let painter = ui.painter_at(rect);
+                    dashed_rect(
+                        &painter,
+                        rect.shrink(1.0 * s),
+                        14.0 * s,
+                        Stroke::new(2.0 * s, BORDER),
+                        8.0 * s,
                     );
-                }
-                painter.text(
-                    rect.left_bottom() + vec2(16.0, -14.0) * s,
-                    Align2::LEFT_BOTTOM,
-                    &ext.manifest.game.name,
-                    bold(17.0 * s),
-                    TEXT,
-                );
-                if i == p.selected {
-                    painter.rect_stroke(rect, r, Stroke::new(2.0 * s, BORDER), StrokeKind::Inside);
-                }
-                if v.focus.item(ui, &resp, false, s) {
-                    pick = Some(i);
-                }
-            }
-            if let Some(i) = pick {
-                p.select(i);
-                p.page = Page::Game;
-            }
-            // "Get more games" tile.
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            let painter = ui.painter_at(rect);
-            dashed_rect(
-                &painter,
-                rect.shrink(1.0 * s),
-                14.0 * s,
-                Stroke::new(2.0 * s, BORDER),
-                8.0 * s,
-            );
-            let c = rect.center() - vec2(0.0, 12.0 * s);
-            let col = if resp.hovered() {
-                TEXT
-            } else {
-                Color32::from_rgb(0x9a, 0xa0, 0xb2)
-            };
-            painter.line_segment(
-                [c - vec2(11.0 * s, 0.0), c + vec2(11.0 * s, 0.0)],
-                Stroke::new(2.0 * s, col),
-            );
-            painter.line_segment(
-                [c - vec2(0.0, 11.0 * s), c + vec2(0.0, 11.0 * s)],
-                Stroke::new(2.0 * s, col),
-            );
-            painter.text(
-                rect.center() + vec2(0.0, 22.0 * s),
-                Align2::CENTER_CENTER,
-                "Get more games",
-                bold(15.0 * s),
-                col,
-            );
-            if v.focus.item(ui, &resp, false, s) {
-                p.page = Page::Store;
-            }
-        });
+                    let c = rect.center() - vec2(0.0, 12.0 * s);
+                    let col = if resp.hovered() {
+                        TEXT
+                    } else {
+                        Color32::from_rgb(0x9a, 0xa0, 0xb2)
+                    };
+                    painter.line_segment(
+                        [c - vec2(11.0 * s, 0.0), c + vec2(11.0 * s, 0.0)],
+                        Stroke::new(2.0 * s, col),
+                    );
+                    painter.line_segment(
+                        [c - vec2(0.0, 11.0 * s), c + vec2(0.0, 11.0 * s)],
+                        Stroke::new(2.0 * s, col),
+                    );
+                    painter.text(
+                        rect.center() + vec2(0.0, 22.0 * s),
+                        Align2::CENTER_CENTER,
+                        "Get more games",
+                        bold(15.0 * s),
+                        col,
+                    );
+                    if v.focus.item(ui, &resp, false, s) {
+                        p.page = Page::Store;
+                    }
+                })
+            });
     });
 }
 
@@ -1187,13 +1373,19 @@ fn mode_cards(ui: &mut Ui, p: &mut Platform, v: &mut View, ext: &Extension) {
         section_label(ui, s, "CHOOSE A MODE");
         let n = ext.manifest.modes.len().min(3) as f32;
         let gap = 16.0 * s;
-        let w = ((ui.available_width() - gap * (n - 1.0)) / n).max(200.0 * s);
+        // Rounded down (and a point spare) so a row of cards never wraps.
+        let w = (((ui.available_width() - gap * (n - 1.0)) / n).floor() - 1.0).max(200.0 * s);
+        let card_h = if v.class == SizeClass::Compact {
+            120.0
+        } else {
+            150.0
+        } * s;
         let mut pick = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
             for m in &ext.manifest.modes {
                 let selected = p.mode == m.id;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 150.0 * s), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, card_h), Sense::click());
                 let r = CornerRadius::same((16.0 * s) as u8);
                 let fill = if selected {
                     SELECTED_CARD
@@ -1705,7 +1897,7 @@ fn store(ui: &mut Ui, p: &mut Platform, v: &mut View) {
             let cols = ((ui.available_width() + gap) / (380.0 * s + gap))
                 .floor()
                 .max(1.0);
-            let w = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor();
+            let w = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor() - 1.0;
             let mut action: Option<(String, &'static str)> = None;
             let confirm_id = egui::Id::new("confirm-remove");
             let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));

@@ -17,11 +17,31 @@ serde.workspace = true
 wasmi = { workspace = true, default-features = false, features = ["std", "validate", "deterministic", "auto-dispatch"] }
 bytemuck = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+# Only the parts of Bevy Mehfil uses: windows and input (with gamepads),
+# and rendering 2D meshes. The menus are egui; no Bevy UI, text, scenes,
+# picking, gizmos, post-processing or image formats.
 bevy = { version = "0.20.1", default-features = false, features = [
-    "2d",
-    "ui",
+    "std",
+    "multi_threaded",
+    "async_executor",
+    "bevy_log",
+    "bevy_asset",
+    "bevy_winit",
+    "bevy_gilrs",
+    "bevy_window",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite_render",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_mesh",
+    "bevy_shader",
+    "bevy_material",
+    "bevy_image",
+    "x11",
+    "wayland",
 ] }
-bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts"] }
+bevy_egui = { version = "0.43.2", default-features = false, features = ["render"] }
 web-time = "1"
 # Downloading games from the catalog. ring rather than aws-lc for TLS: it
 # cross-compiles to Android and iOS without CMake.
