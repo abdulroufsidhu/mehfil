@@ -1,0 +1,84 @@
+[game]
+id = "mehfil.shooter"
+name = "Shooter"
+version = "0.3.2"
+abi = 1
+entry = "game.wasm"
+description = "Top-down twin-stick shooter. Blue is you, green your team, red the enemy."
+
+# Asking for multiplayer is what lets the platform offer hosting and joining,
+# and what gives the game access to the `mehfil_mp` functions.
+[capabilities.multiplayer]
+min_players = 1
+max_players = 8
+
+[[modes]]
+id = 0
+name = "Horde"
+description = "Waves of six kinds of zombie, three lives each. Guns and power-ups drop from the fallen."
+# The platform keeps a high-score table for this mode.
+scores = true
+stat_name = "Wave"
+param_name = "Zombies at once"
+param_default = 300
+param_choices = [100, 300, 1000, 2000, 4000]
+
+[[modes]]
+id = 1
+name = "Team deathmatch"
+description = "Two teams; joiners alternate. First team to 25 kills wins."
+scores = true
+stat_name = "Kills"
+
+[[modes]]
+id = 2
+name = "Swarm (stress test)"
+description = "The zombie count is held at the limit. For measuring performance."
+param_name = "Zombies at once"
+param_default = 1000
+param_choices = [500, 1000, 2000, 4000]
+
+# The game's controls. The platform binds keys, mouse, gamepad and touch to
+# them, and players can change those bindings for this game from its menu.
+[[actions]]
+id = "move"
+name = "Move"
+kind = "stick"
+
+[[actions]]
+id = "aim"
+name = "Aim"
+kind = "aim"
+
+[[actions]]
+id = "fire"
+name = "Fire"
+kind = "button"
+bit = 0
+
+[[actions]]
+id = "dash"
+name = "Dash"
+kind = "button"
+bit = 1
+
+[[actions]]
+id = "grenade"
+name = "Grenade"
+kind = "button"
+bit = 2
+# On touch screens: drag from the button to pick where it lands.
+cast = "point"
+range = 560
+
+[[actions]]
+id = "shockwave"
+name = "Shockwave"
+kind = "button"
+bit = 3
+
+[[actions]]
+id = "adrenaline"
+name = "Adrenaline"
+kind = "button"
+bit = 4
