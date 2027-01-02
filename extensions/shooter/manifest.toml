@@ -1,7 +1,7 @@
 [game]
 id = "mehfil.shooter"
 name = "Shooter"
-version = "0.3.0"
+version = "0.3.1"
 abi = 1
 entry = "game.wasm"
 description = "Top-down twin-stick shooter. Blue is you, green your team, red the enemy."
@@ -37,3 +37,45 @@ description = "The zombie count is held at the limit. For measuring performance.
 param_name = "Zombies at once"
 param_default = 1000
 param_choices = [500, 1000, 2000, 4000]
+
+# The game's controls. The platform binds keys, mouse, gamepad and touch to
+# them, and players can change those bindings for this game from its menu.
+[[actions]]
+id = "move"
+name = "Move"
+kind = "stick"
+
+[[actions]]
+id = "aim"
+name = "Aim"
+kind = "aim"
+
+[[actions]]
+id = "fire"
+name = "Fire"
+kind = "button"
+bit = 0
+
+[[actions]]
+id = "dash"
+name = "Dash"
+kind = "button"
+bit = 1
+
+[[actions]]
+id = "grenade"
+name = "Grenade"
+kind = "button"
+bit = 2
+
+[[actions]]
+id = "shockwave"
+name = "Shockwave"
+kind = "button"
+bit = 3
+
+[[actions]]
+id = "adrenaline"
+name = "Adrenaline"
+kind = "button"
+bit = 4

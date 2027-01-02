@@ -17,6 +17,20 @@ pub struct Manifest {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub modes: Vec<Mode>,
+    /// The game's controls. None declared: the original fixed layout.
+    #[serde(default)]
+    pub actions: Vec<crate::controls::ActionDecl>,
+}
+
+impl Manifest {
+    /// The game's actions, or the original fixed layout if it declares none.
+    pub fn actions(&self) -> Vec<crate::controls::ActionDecl> {
+        if self.actions.is_empty() {
+            crate::controls::legacy_actions()
+        } else {
+            self.actions.clone()
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -161,6 +175,8 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             return Err(format!("{}: invalid player counts", manifest.game.id));
         }
     }
+    crate::controls::validate(&manifest.actions)
+        .map_err(|e| format!("{}: {e}", manifest.game.id))?;
     Ok(manifest)
 }
 

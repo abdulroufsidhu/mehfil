@@ -75,12 +75,16 @@ pub fn ui_system(
         Screen::Playing => {
             if let Ok(w) = windows.single() {
                 hud(ctx, p, w);
-                end_panel(ctx, p, w);
-                if p.touch_seen {
-                    touch_overlay(ctx, w, &touches, p);
-                    touch_buttons(ctx, p);
+                if p.menu.is_some() {
+                    crate::launcher::show_menu(ctx, p);
                 } else {
-                    skill_bar(ctx, p, w);
+                    end_panel(ctx, p, w);
+                    if p.touch_seen {
+                        touch_overlay(ctx, w, &touches, p);
+                        touch_buttons(ctx, p);
+                    } else {
+                        skill_bar(ctx, p, w);
+                    }
                 }
             }
         }
@@ -302,7 +306,7 @@ fn hud(ctx: &egui::Context, p: &mut Platform, window: &Window) {
     } else if p.touch_seen {
         String::new()
     } else {
-        "F3 network · Esc leave".to_owned()
+        "F3 network · Esc menu".to_owned()
     };
     painter.text(
         egui::pos2(w_px / 2.0, h_px - 12.0),
@@ -341,8 +345,8 @@ fn touch_buttons(ctx: &egui::Context, p: &mut Platform) {
         .anchor(Align2::LEFT_TOP, [16.0, 56.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Leave").clicked() {
-                    p.leave();
+                if ui.button("Menu").clicked() {
+                    p.menu = Some(crate::launcher::Menu::Main);
                 }
                 if ui.selectable_label(p.show_net, "Network").clicked() {
                     p.show_net = !p.show_net;
@@ -542,21 +546,7 @@ fn skill_bar(ctx: &egui::Context, p: &Platform, window: &Window) {
             Stroke::new(1.5, color.gamma_multiply(0.4))
         };
         painter.rect_stroke(rect, rounding, border, egui::StrokeKind::Inside);
-        let slot = mehfil_abi::buttons::SKILLS
-            .iter()
-            .position(|&b| b == s.button)
-            .unwrap_or(i);
-        let key = if p.pad_seen {
-            crate::input::SKILL_PAD_LABELS
-                .get(slot)
-                .copied()
-                .unwrap_or("")
-        } else {
-            crate::input::SKILL_KEYS
-                .get(slot)
-                .map(|k| k.1)
-                .unwrap_or("")
-        };
+        let key = p.live.label(s.button, p.pad_seen).unwrap_or("");
         painter.text(
             rect.min + egui::vec2(7.0, 5.0) * scale,
             Align2::LEFT_TOP,

@@ -6,6 +6,7 @@
 //! rollback over every link between nearby devices. A game that does not ask
 //! gets no networking at all.
 
+pub mod controls;
 pub mod extension;
 mod input;
 pub mod launcher;
@@ -93,6 +94,23 @@ pub struct Platform {
     pub store: store::Store,
     /// High scores of every game on this device.
     pub scores: scores::Scores,
+    /// Control bindings, and the current game's, resolved each frame.
+    pub controls: controls::Controls,
+    pub live: controls::Live,
+    /// The menu over a running match, when open.
+    pub menu: Option<launcher::Menu>,
+    pub menu_last: Option<launcher::Menu>,
+    /// A control waiting for the next key or button pressed.
+    pub capture: Option<controls::Capture>,
+    /// The pointer is over the control being captured (clicking it with a
+    /// mouse button binds that button).
+    pub capture_hover: bool,
+    /// Input this frame went to capturing a control: menus and the game
+    /// ignore it.
+    pub eat_input: bool,
+    /// A physical keyboard has been used (touch devices hide its column
+    /// otherwise).
+    pub keyboard_seen: bool,
     started_at: Instant,
     last_log: Instant,
     /// Frames drawn since start, for the exit summary.
@@ -135,6 +153,14 @@ impl Platform {
             last_view: None,
             store: store::Store::new(),
             scores: scores::Scores::load(),
+            controls: controls::Controls::load(),
+            live: controls::Live::default(),
+            menu: None,
+            menu_last: None,
+            capture: None,
+            capture_hover: false,
+            eat_input: false,
+            keyboard_seen: false,
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             pad_seen: false,
             started_at: Instant::now(),
@@ -385,6 +411,8 @@ impl Platform {
         }
         self.lobby = None;
         self.sim = None;
+        self.menu = None;
+        self.capture = None;
         self.screen = Screen::Library;
         self.sync_networking();
     }
@@ -529,6 +557,77 @@ fn log_net(p: &Platform, mesh: &MeshState) {
 /// Menu input for the launcher: arrow keys, Enter and Esc, a gamepad's D-pad,
 /// left stick and face buttons, and Android's Back button. The stick repeats
 /// while held, like a key.
+/// While a control waits to be rebound, the next key or button pressed
+/// goes to it, and nothing else sees that input.
+fn capture_system(
+    mut p: NonSendMut<Platform>,
+    keys: Res<ButtonInput<KeyCode>>,
+    logical: Res<ButtonInput<bevy::input::keyboard::Key>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    gamepads: Query<&Gamepad>,
+) {
+    use controls::{Control, Device};
+    let p = &mut *p;
+    p.eat_input = false;
+    let Some(cap) = p.capture.clone() else { return };
+    p.eat_input = true;
+    let cancel = keys.just_pressed(KeyCode::Escape)
+        || logical.just_pressed(bevy::input::keyboard::Key::BrowserBack)
+        || gamepads
+            .iter()
+            .any(|g| g.just_pressed(GamepadButton::Start));
+    if cancel {
+        p.capture = None;
+        return;
+    }
+    let actions = match &cap.scope {
+        controls::Scope::Global => controls::global_actions(),
+        controls::Scope::Game(_) => match &p.sim {
+            Some(sim) => sim.actions.clone(),
+            None => {
+                p.capture = None;
+                return;
+            }
+        },
+    };
+    let got = match cap.device {
+        Device::Keys => {
+            if keys.any_just_pressed([KeyCode::Backspace, KeyCode::Delete]) {
+                p.controls.clear(&actions, &cap);
+                p.capture = None;
+                return;
+            }
+            let key = keys
+                .get_just_pressed()
+                .map(|&k| Control::Key(k))
+                .find(|c| c.bindable());
+            // A mouse button binds only when clicked on the box waiting for
+            // it; clicking anywhere else gives up.
+            let click = mouse.get_just_pressed().next().copied();
+            match (key, click) {
+                (Some(k), _) => Some(k),
+                (None, Some(m)) if p.capture_hover => {
+                    Some(Control::Mouse(m)).filter(|c| c.bindable())
+                }
+                (None, Some(_)) => {
+                    p.capture = None;
+                    return;
+                }
+                (None, None) => None,
+            }
+        }
+        Device::Pad => gamepads
+            .iter()
+            .flat_map(|g| g.get_just_pressed())
+            .map(|&b| Control::Pad(b))
+            .find(|c| c.bindable()),
+    };
+    if let Some(c) = got {
+        p.controls.assign(&actions, &cap, c);
+        p.capture = None;
+    }
+}
+
 fn nav_system(
     mut p: NonSendMut<Platform>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -541,7 +640,11 @@ fn nav_system(
     p.frames += 1;
     p.poll_store();
     let mut nav = launcher::NavInput::default();
-    if p.screen == Screen::Playing {
+    if keys.get_just_pressed().next().is_some() {
+        p.keyboard_seen = true;
+    }
+    if p.eat_input || (p.screen == Screen::Playing && p.menu.is_none()) {
+        nav.gamepad = gamepads.iter().next().is_some();
         p.nav = nav;
         return;
     }
@@ -647,12 +750,47 @@ fn play_system(
         // Menus take Back through `nav_system`.
         return;
     }
-    if back || keys.just_pressed(KeyCode::Escape) {
-        p.leave();
+    p.pad_seen = gamepads.iter().next().is_some();
+    let pad_start = gamepads
+        .iter()
+        .any(|g| g.just_pressed(GamepadButton::Start));
+    let over = p.sim.as_ref().is_some_and(|s| s.outcome.is_some());
+    if !p.eat_input {
+        if p.menu.is_none() {
+            // Esc, Back and Start open the menu. (At the end of a match,
+            // Start plays again instead; see below.)
+            let start = pad_start && !(over && p.can_replay());
+            if back || keys.just_pressed(KeyCode::Escape) || start {
+                p.menu = Some(launcher::Menu::Main);
+                // This press opened the menu; it must not also act in it.
+                p.nav = launcher::NavInput::default();
+            }
+        } else if pad_start {
+            p.menu = None;
+        }
+    }
+    if let Some(sim) = p.sim.as_ref() {
+        p.live = p.controls.live(&sim.game, &sim.actions);
+    }
+    if p.menu.is_some() {
+        p.crosshair = None;
+        let Some(sim) = p.sim.as_mut() else { return };
+        if sim.can_pause() {
+            // Alone: the game stands still.
+            sim.hold();
+        } else {
+            // Others keep playing: this player stands still.
+            sim.update(mehfil_abi::Input::default());
+            sim.skills = sim.vm.skills(sim.local as u32);
+            p.check_result();
+        }
+        if let Some(reason) = p.sim.as_ref().and_then(|s| s.ended.clone()) {
+            p.notice = Some(format!("Game ended: {reason}"));
+            p.leave();
+        }
         return;
     }
     let bot = p.opts.bot;
-    p.pad_seen = gamepads.iter().next().is_some();
     let Some(sim) = p.sim.as_mut() else { return };
     let skill_bits: Vec<u16> = sim
         .skills
@@ -670,6 +808,8 @@ fn play_system(
         .unwrap_or(false);
     let input = if bot {
         input::bot(time.elapsed_secs(), sim.local as f32 * 1.7)
+    } else if p.eat_input {
+        mehfil_abi::Input::default()
     } else {
         input::gather(
             &keys,
@@ -680,6 +820,7 @@ fn play_system(
             cam_h,
             ui_wants_pointer,
             &skill_bits,
+            &p.live,
         )
     };
     p.crosshair = None;
@@ -702,9 +843,6 @@ fn play_system(
     }
     // Not A: that is dash, and a player still mashing it would skip
     // straight past their score.
-    let pad_start = gamepads
-        .iter()
-        .any(|g| g.just_pressed(GamepadButton::Start));
     if over && p.can_replay() && (keys.just_pressed(KeyCode::Enter) || pad_start) {
         p.replay();
         return;
@@ -799,6 +937,7 @@ pub fn run_with(extra: impl FnOnce(&mut App)) {
     .add_systems(
         Update,
         (
+            capture_system,
             nav_system,
             net_system,
             play_system,

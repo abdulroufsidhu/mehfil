@@ -16,6 +16,9 @@ use mehfil_net::mesh::Policy;
 use crate::extension::Extension;
 use crate::{Platform, Screen};
 
+mod controls_ui;
+pub use controls_ui::{Menu, show_menu};
+
 // Palette.
 pub const BG: Color32 = Color32::from_rgb(0x12, 0x14, 0x1b);
 const SURFACE: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x27);
@@ -2179,28 +2182,7 @@ fn settings(ui: &mut Ui, p: &mut Platform, v: &mut View) {
         }
     });
 
-    card(ui, s, |ui| {
-        ui.label(
-            egui::RichText::new("Controls")
-                .font(bold(18.0 * s))
-                .color(TEXT),
-        );
-        body(
-            ui,
-            s,
-            "Keyboard: WASD moves, the mouse or arrow keys aim and fire, Space dashes, Esc leaves a game.",
-        );
-        body(
-            ui,
-            s,
-            "Gamepad: left stick moves, right stick aims, right trigger fires, A or left trigger dashes. In menus, the D-pad moves and A selects.",
-        );
-        body(
-            ui,
-            s,
-            "Touch: drag on the left half to move, on the right half to aim and fire; tap DASH to dash.",
-        );
-    });
+    controls_ui::settings_controls(ui, p, v);
 
     card(ui, s, |ui| {
         ui.label(
