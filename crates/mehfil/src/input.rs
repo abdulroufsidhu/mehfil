@@ -1,7 +1,10 @@
-//! Turns keyboard, mouse and gamepad state into the game's 8-byte [`Input`].
+//! Turns keyboard, mouse, gamepad and touch state into the game's 8-byte
+//! [`Input`], through the player's control bindings.
 
 use bevy::prelude::*;
 use mehfil_abi::{Input, buttons};
+
+use crate::controls::{Binding, Control, Device, Live, Part, Stick};
 
 /// World units from the player that a fully pushed right stick aims at.
 const STICK_AIM_DISTANCE: f32 = 300.0;
@@ -110,6 +113,31 @@ pub fn touch_roles(touches: &Touches, window: &Window, pads: &[TouchButton]) -> 
         .collect()
 }
 
+/// Whether a control is held. Mouse buttons don't count while the pointer
+/// is over the interface.
+fn down(
+    c: Control,
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+    gamepads: &Query<&Gamepad>,
+    ui_wants_pointer: bool,
+) -> bool {
+    match c {
+        Control::Key(k) => keys.pressed(k),
+        Control::Mouse(m) => !ui_wants_pointer && mouse.pressed(m),
+        Control::Pad(b) => gamepads.iter().any(|g| g.pressed(b)),
+    }
+}
+
+/// Up, down, left and right of a stick binding, from one device's controls.
+fn dirs(b: &Binding, device: Device, held: &dyn Fn(Control) -> bool) -> Vec2 {
+    let on = |i: usize| b.get(Part::Dir(i), device).iter().any(|&c| held(c)) as i32 as f32;
+    Vec2::new(on(3) - on(2), on(0) - on(1))
+}
+
+/// Keyboard and mouse, then gamepad, then touch, through the game's
+/// bindings (`live`). `skills` lists the skill buttons the game shows, for
+/// the touch layout.
 #[allow(clippy::too_many_arguments)]
 pub fn gather(
     keys: &ButtonInput<KeyCode>,
@@ -120,49 +148,71 @@ pub fn gather(
     cam_height: f32,
     ui_wants_pointer: bool,
     skills: &[u16],
+    live: &Live,
 ) -> Input {
-    let (mut mv, arrows, mut fire, mut held) = keyboard(keys, mouse, ui_wants_pointer);
-    // The camera is centred on the local player, so aim is the cursor's
-    // offset from the window centre, converted to world units.
+    let held = |c: Control| down(c, keys, mouse, gamepads, ui_wants_pointer);
+    let mut mv = Vec2::ZERO;
     let mut aim = Vec2::ZERO;
-    if let Some(w) = window {
-        if let Some(cursor) = w.cursor_position() {
+    let mut fire = false;
+    let mut bits = 0u16;
+    let dz = live.deadzone;
+    let pad_stick = |s: Stick| -> Vec2 {
+        let mut best = Vec2::ZERO;
+        for g in gamepads.iter() {
+            let v = match s {
+                Stick::Left => g.left_stick(),
+                Stick::Right => g.right_stick(),
+                Stick::None => Vec2::ZERO,
+            };
+            if v.length() > best.length() {
+                best = v;
+            }
+        }
+        best
+    };
+
+    if let Some(b) = &live.mv {
+        let k = dirs(b, Device::Keys, &held) + dirs(b, Device::Pad, &held);
+        if k != Vec2::ZERO {
+            mv = k;
+        }
+        let st = pad_stick(b.stick);
+        if st.length() > dz {
+            mv = st;
+        }
+    }
+
+    if let Some(b) = &live.aim {
+        // The camera is centred on the local player, so aim is the cursor's
+        // offset from the window centre, converted to world units.
+        if b.mouse
+            && let Some(w) = window
+            && let Some(cursor) = w.cursor_position()
+        {
             let centre = Vec2::new(w.width(), w.height()) / 2.0;
             let world_per_px = cam_height / w.height().max(1.0);
             aim = (cursor - centre) * world_per_px;
             aim.y = -aim.y;
         }
-    }
-    if arrows != Vec2::ZERO {
-        aim = arrows.normalize() * STICK_AIM_DISTANCE;
-        fire = true;
+        let k = dirs(b, Device::Keys, &held);
+        if k != Vec2::ZERO {
+            aim = k.normalize() * STICK_AIM_DISTANCE;
+            fire |= b.keys_fire;
+        }
+        let p = dirs(b, Device::Pad, &held);
+        let st = pad_stick(b.stick);
+        if st.length() > dz + 0.1 {
+            aim = st.normalize() * STICK_AIM_DISTANCE;
+            fire |= b.stick_fires;
+        } else if p != Vec2::ZERO {
+            aim = p.normalize() * STICK_AIM_DISTANCE;
+            fire |= b.stick_fires;
+        }
     }
 
-    for pad in gamepads.iter() {
-        let l = pad.left_stick();
-        if l.length() > 0.15 {
-            mv = l;
-        }
-        let r = pad.right_stick();
-        if r.length() > 0.25 {
-            aim = r.normalize() * STICK_AIM_DISTANCE;
-        }
-        fire |=
-            pad.pressed(GamepadButton::RightTrigger2) || pad.pressed(GamepadButton::RightTrigger);
-        for (bit, pressed) in [
-            (
-                buttons::SKILL_1,
-                pad.pressed(GamepadButton::South)
-                    || pad.pressed(GamepadButton::LeftTrigger2)
-                    || pad.pressed(GamepadButton::LeftTrigger),
-            ),
-            (buttons::SKILL_2, pad.pressed(GamepadButton::West)),
-            (buttons::SKILL_3, pad.pressed(GamepadButton::North)),
-            (buttons::SKILL_4, pad.pressed(GamepadButton::East)),
-        ] {
-            if pressed {
-                held |= bit;
-            }
+    for (mask, b) in &live.buttons {
+        if b.keys.iter().chain(&b.pad).any(|&c| held(c)) {
+            bits |= mask;
         }
     }
 
@@ -173,6 +223,7 @@ pub fn gather(
         if !roles.is_empty() {
             mv = Vec2::ZERO;
             fire = false;
+            bits = 0;
             let mut aimed = false;
             for role in roles {
                 match role {
@@ -188,7 +239,7 @@ pub fn gather(
                         }
                         fire = d.length() > FIRE_DEADZONE;
                     }
-                    TouchRole::Button(bit) => held |= bit,
+                    TouchRole::Button(bit) => bits |= bit,
                 }
             }
             if !aimed && mv.length() > 0.1 {
@@ -198,52 +249,7 @@ pub fn gather(
         }
     }
 
-    pack(mv, aim, fire, held)
-}
-
-/// Keyboard keys for the skill buttons, in slot order.
-pub const SKILL_KEYS: [(KeyCode, &str); 4] = [
-    (KeyCode::Space, "Space"),
-    (KeyCode::KeyQ, "Q"),
-    (KeyCode::KeyE, "E"),
-    (KeyCode::KeyR, "R"),
-];
-/// Gamepad buttons for the skill buttons, in slot order.
-pub const SKILL_PAD_LABELS: [&str; 4] = ["A", "X", "Y", "B"];
-
-/// Keyboard and mouse buttons: (move, arrow-key aim, fire, held skill bits).
-///
-/// WASD moves. The arrow keys are a second stick: hold one to aim that way
-/// and fire. That keeps the game playable on laptops whose touchpad switches
-/// off while keys are held (a common default).
-fn keyboard(
-    keys: &ButtonInput<KeyCode>,
-    mouse: &ButtonInput<MouseButton>,
-    ui_wants_pointer: bool,
-) -> (Vec2, Vec2, bool, u16) {
-    let axis = |pos: KeyCode, neg: KeyCode| {
-        keys.pressed(pos) as i32 as f32 - keys.pressed(neg) as i32 as f32
-    };
-    let mv = Vec2::new(
-        axis(KeyCode::KeyD, KeyCode::KeyA),
-        axis(KeyCode::KeyW, KeyCode::KeyS),
-    );
-    let arrows = Vec2::new(
-        axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
-        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
-    );
-    let fire = !ui_wants_pointer && mouse.pressed(MouseButton::Left);
-    let mut held = 0;
-    for ((key, _), bit) in SKILL_KEYS.iter().zip(buttons::SKILLS) {
-        if keys.pressed(*key) {
-            held |= bit;
-        }
-    }
-    // Shift and the right mouse button dash too.
-    if keys.pressed(KeyCode::ShiftLeft) || mouse.pressed(MouseButton::Right) {
-        held |= buttons::DASH;
-    }
-    (mv, arrows, fire, held)
+    pack(mv, aim, fire, bits)
 }
 
 pub fn pack(mv: Vec2, aim: Vec2, fire: bool, held: u16) -> Input {
@@ -275,6 +281,7 @@ pub fn bot(t: f32, seed: f32) -> Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::{Controls, legacy_actions};
 
     fn held(codes: &[KeyCode]) -> ButtonInput<KeyCode> {
         let mut k = ButtonInput::default();
@@ -284,13 +291,38 @@ mod tests {
         k
     }
 
+    /// Keyboard only, through the default bindings of the original layout.
+    fn keyboard(codes: &[KeyCode], live: &Live) -> Input {
+        let mut app = App::new();
+        app.world_mut().spawn_empty();
+        let keys = held(codes);
+        let mouse = ButtonInput::default();
+        let touches = Touches::default();
+        let mut state = bevy::ecs::system::SystemState::<Query<&Gamepad>>::new(app.world_mut());
+        let pads = state.get(app.world()).unwrap();
+        gather(
+            &keys,
+            &mouse,
+            &touches,
+            None,
+            &pads,
+            800.0,
+            false,
+            &[],
+            live,
+        )
+    }
+
+    fn defaults() -> Live {
+        Controls::default().live("g", &legacy_actions())
+    }
+
     #[test]
     fn skill_keys_set_their_bits() {
-        let mouse = ButtonInput::default();
-        let (_, _, _, bits) = keyboard(&held(&[KeyCode::KeyQ, KeyCode::KeyR]), &mouse, false);
-        assert_eq!(bits, buttons::SKILL_2 | buttons::SKILL_4);
-        let (_, _, _, bits) = keyboard(&held(&[KeyCode::ShiftLeft]), &mouse, false);
-        assert_eq!(bits, buttons::DASH);
+        let i = keyboard(&[KeyCode::KeyQ, KeyCode::KeyR], &defaults());
+        assert_eq!(i.buttons, buttons::SKILL_2 | buttons::SKILL_4);
+        let i = keyboard(&[KeyCode::ShiftLeft], &defaults());
+        assert_eq!(i.buttons, buttons::DASH);
     }
 
     #[test]
@@ -311,20 +343,44 @@ mod tests {
     }
 
     #[test]
-    fn wasd_moves_and_arrows_aim_independently() {
-        let mouse = ButtonInput::default();
-        let (mv, arrows, fire, _) = keyboard(
-            &held(&[KeyCode::KeyW, KeyCode::KeyD, KeyCode::ArrowLeft]),
-            &mouse,
-            false,
+    fn wasd_moves_and_arrows_aim_and_fire() {
+        let i = keyboard(
+            &[KeyCode::KeyW, KeyCode::KeyD, KeyCode::ArrowLeft],
+            &defaults(),
         );
-        assert_eq!(mv, Vec2::new(1.0, 1.0));
-        assert_eq!(arrows, Vec2::new(-1.0, 0.0));
-        assert!(!fire, "arrow fire is decided by the caller");
+        assert!(i.move_x > 80 && i.move_y > 80);
+        assert!(i.aim_x < 0 && i.aim_y == 0);
+        assert_eq!(i.buttons, buttons::FIRE);
+        // Arrows alone don't move the player.
+        let i = keyboard(&[KeyCode::ArrowUp], &defaults());
+        assert_eq!((i.move_x, i.move_y), (0, 0));
+    }
 
-        // Arrows alone don't move the player any more.
-        let (mv, arrows, _, _) = keyboard(&held(&[KeyCode::ArrowUp]), &mouse, false);
-        assert_eq!(mv, Vec2::ZERO);
-        assert_eq!(arrows, Vec2::new(0.0, 1.0));
+    #[test]
+    fn rebound_keys_take_effect() {
+        let mut c = Controls::default();
+        let actions = legacy_actions();
+        let cap = |action: &str, part| crate::controls::Capture {
+            scope: crate::controls::Scope::Game("g".into()),
+            action: action.into(),
+            part,
+            device: Device::Keys,
+            slot: 0,
+        };
+        c.assign(
+            &actions,
+            &cap("skill2", Part::Whole),
+            Control::Key(KeyCode::KeyG),
+        );
+        c.assign(
+            &actions,
+            &cap("move", Part::Dir(0)),
+            Control::Key(KeyCode::KeyI),
+        );
+        let live = c.live("g", &actions);
+        assert_eq!(keyboard(&[KeyCode::KeyG], &live).buttons, buttons::SKILL_2);
+        assert_eq!(keyboard(&[KeyCode::KeyQ], &live).buttons, 0);
+        assert!(keyboard(&[KeyCode::KeyI], &live).move_y > 100);
+        assert_eq!(keyboard(&[KeyCode::KeyW], &live).move_y, 0);
     }
 }

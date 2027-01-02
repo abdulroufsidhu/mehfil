@@ -66,6 +66,16 @@ xtask                packaging: `cargo xtask dist|catalog|apk|web|ios`
   out, and release builds optimise for size with whole-program LTO while the
   hot paths (game interpreter, simulation, rollback, networking, ECS, maths)
   stay optimised for speed. The Android APK is about 10 MiB.
+* **Games declare actions; the platform binds devices.** A manifest lists
+  `[[actions]]`, each a `stick` (the input's move stick), an `aim` (the aim
+  offset) or a `button` (one of 16 bits), with optional default `keys` and
+  `pad` controls. Games without actions get the original layout (move, aim,
+  fire, four skills). A binding comes from the player's choice for that game
+  (pause menu: Esc, Start or Back, then Controls), else their global choice
+  for the slot (Settings), else the game's default, else the platform's.
+  Taking a control another action uses swaps the two. Bindings are saved in
+  `controls.toml` in the data folder (local storage on the web). Esc, Back,
+  F3 and the gamepad's Start are kept for the platform.
 * **Networking runs on its own threads.** One receiver per link blocks on its
   socket, so pings are answered and inputs are queued the instant they land,
   independent of the frame rate; a timer thread sends beacons and pings.
@@ -113,8 +123,8 @@ both up, because Android only accepts updates signed with the same key. Set
 `MEHFIL_KEYSTORE` and `MEHFIL_KEYSTORE_PASS` to use your own key instead.
 
 Touch controls: drag on the left half to move, on the right half to aim and
-fire, and hold the DASH button to dash. Leave and Network buttons sit at the
-top left; the Back button also leaves a match or lobby. The app holds a Wi-Fi
+fire, and tap the skill buttons around DASH. Menu and Network buttons sit at
+the top left; the Back button opens the menu in a match and leaves a lobby. The app holds a Wi-Fi
 multicast lock, because Android otherwise drops the beacons nearby devices use
 to find each other.
 

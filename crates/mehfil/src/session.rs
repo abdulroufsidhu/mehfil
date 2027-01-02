@@ -63,6 +63,9 @@ pub struct Sim {
     pub outcome: Option<Outcome>,
     /// The local player's skills, read after every update.
     pub skills: Option<mehfil_abi::SkillBar>,
+    /// The game's id and actions, for its control bindings.
+    pub game: String,
+    pub actions: Vec<crate::controls::ActionDecl>,
     accumulator: Duration,
     last: Option<Instant>,
 }
@@ -114,6 +117,8 @@ impl Sim {
             param: setup.param,
             outcome: None,
             skills: None,
+            game: ext.id().to_owned(),
+            actions: ext.manifest.actions(),
             accumulator: Duration::ZERO,
             last: None,
         })
@@ -191,6 +196,18 @@ impl Sim {
             local,
         };
         Self::boot(ext, &setup, Driver::P2P(session))
+    }
+
+    /// Solo only: skips the time that passes until the next update, so the
+    /// game stands still while the menu is open.
+    pub fn hold(&mut self) {
+        self.last = None;
+        self.accumulator = Duration::ZERO;
+    }
+
+    /// Whether the game can stand still: only when nobody else is in it.
+    pub fn can_pause(&self) -> bool {
+        !matches!(self.driver, Driver::P2P(_))
     }
 
     /// Advances as many ticks as real time asks for. Call once per rendered frame.
