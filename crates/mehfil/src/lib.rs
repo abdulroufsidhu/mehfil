@@ -15,6 +15,7 @@ pub mod runtime;
 mod scores;
 mod session;
 pub mod store;
+mod touch;
 mod ui;
 
 use std::sync::Arc;
@@ -108,6 +109,11 @@ pub struct Platform {
     /// Input this frame went to capturing a control: menus and the game
     /// ignore it.
     pub eat_input: bool,
+    /// Touch controls: what the fingers are doing, and where the buttons are.
+    pub touch: touch::TouchState,
+    pub touch_layout: touch::Layout,
+    /// The touch control selected in the layout editor.
+    pub layout_sel: Option<String>,
     /// A physical keyboard has been used (touch devices hide its column
     /// otherwise).
     pub keyboard_seen: bool,
@@ -161,6 +167,9 @@ impl Platform {
             capture_hover: false,
             eat_input: false,
             keyboard_seen: false,
+            touch: touch::TouchState::default(),
+            touch_layout: touch::Layout::default(),
+            layout_sel: None,
             touch_seen: cfg!(target_os = "android") || cfg!(target_os = "ios"),
             pad_seen: false,
             started_at: Instant::now(),
@@ -413,8 +422,73 @@ impl Platform {
         self.sim = None;
         self.menu = None;
         self.capture = None;
+        self.touch.clear();
         self.screen = Screen::Library;
         self.sync_networking();
+    }
+
+    /// The on-screen buttons the running game wants: its button actions,
+    /// except the main one when an aim stick fires it. A game that declares
+    /// no actions gets one per skill it lists, or just dash.
+    pub fn touch_items(&self) -> Vec<touch::Item> {
+        use controls::ActionKind;
+        let Some(sim) = &self.sim else {
+            return Vec::new();
+        };
+        let skills: Vec<mehfil_abi::Skill> = sim
+            .skills
+            .map(|b| b.skills[..b.count as usize].to_vec())
+            .unwrap_or_default();
+        let skill_name = |bit: u16| {
+            skills
+                .iter()
+                .find(|k| k.button == bit)
+                .map(|k| k.name().to_owned())
+        };
+        if sim.actions == controls::legacy_actions() {
+            if skills.is_empty() {
+                return vec![touch::Item {
+                    id: "skill1".into(),
+                    bit: mehfil_abi::buttons::DASH,
+                    cast: controls::Cast::Tap,
+                    range: 0.0,
+                    label: "Dash".into(),
+                }];
+            }
+            return skills
+                .iter()
+                .map(|k| touch::Item {
+                    id: format!("bit{}", k.button.trailing_zeros()),
+                    bit: k.button,
+                    cast: controls::Cast::Tap,
+                    range: 0.0,
+                    label: k.name().to_owned(),
+                })
+                .collect();
+        }
+        let has_aim = sim.actions.iter().any(|a| a.kind == ActionKind::Aim);
+        sim.actions
+            .iter()
+            .filter(|a| a.kind == ActionKind::Button && !(has_aim && a.bit == 0))
+            .map(|a| touch::Item {
+                id: a.id.clone(),
+                bit: a.mask(),
+                cast: a.cast,
+                range: a.range,
+                label: skill_name(a.mask()).unwrap_or_else(|| a.name.clone()),
+            })
+            .collect()
+    }
+
+    /// The running game's touch layout on a screen of `size`.
+    pub fn touch_layout_for(&self, size: Vec2) -> touch::Layout {
+        let game = self.sim.as_ref().map(|s| s.game.as_str()).unwrap_or("");
+        touch::layout(
+            size,
+            &self.touch_items(),
+            &self.controls.touch,
+            self.controls.layouts.get(game),
+        )
     }
 
     pub fn browse(&self) -> Vec<lobby::Found> {
@@ -774,6 +848,8 @@ fn play_system(
     }
     if p.menu.is_some() {
         p.crosshair = None;
+        // Fingers lifted while the menu was up would leave casts hanging.
+        p.touch.clear();
         let Some(sim) = p.sim.as_mut() else { return };
         if sim.can_pause() {
             // Alone: the game stands still.
@@ -791,16 +867,10 @@ fn play_system(
         return;
     }
     let bot = p.opts.bot;
+    if let Ok(w) = windows.single() {
+        p.touch_layout = p.touch_layout_for(Vec2::new(w.width(), w.height()));
+    }
     let Some(sim) = p.sim.as_mut() else { return };
-    let skill_bits: Vec<u16> = sim
-        .skills
-        .map(|b| {
-            b.skills[..b.count as usize]
-                .iter()
-                .map(|s| s.button)
-                .collect()
-        })
-        .unwrap_or_default();
     let cam_h = sim.vm.frame.header.cam_height.max(100.0);
     let ui_wants_pointer = egui
         .ctx_mut()
@@ -819,8 +889,8 @@ fn play_system(
             &gamepads,
             cam_h,
             ui_wants_pointer,
-            &skill_bits,
             &p.live,
+            Some((&mut p.touch, &p.touch_layout, p.controls.touch.cast)),
         )
     };
     p.crosshair = None;

@@ -1,7 +1,7 @@
 [game]
 id = "mehfil.shooter"
 name = "Shooter"
-version = "0.3.1"
+version = "0.3.2"
 abi = 1
 entry = "game.wasm"
 description = "Top-down twin-stick shooter. Blue is you, green your team, red the enemy."
@@ -67,6 +67,9 @@ id = "grenade"
 name = "Grenade"
 kind = "button"
 bit = 2
+# On touch screens: drag from the button to pick where it lands.
+cast = "point"
+range = 560
 
 [[actions]]
 id = "shockwave"

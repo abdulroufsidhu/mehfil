@@ -4,114 +4,10 @@
 use bevy::prelude::*;
 use mehfil_abi::{Input, buttons};
 
-use crate::controls::{Binding, Control, Device, Live, Part, Stick};
+use crate::controls::{Binding, CastMode, Control, Device, Live, Part, Stick};
+use crate::touch::{Layout, TouchState};
 
-/// World units from the player that a fully pushed right stick aims at.
-const STICK_AIM_DISTANCE: f32 = 300.0;
-
-/// Touch layout, in logical pixels. A touch's start position is its stick's
-/// centre, so the sticks appear wherever the thumbs land.
-pub const STICK_RADIUS: f32 = 70.0;
-pub const DASH_RADIUS: f32 = 52.0;
-pub const DASH_MARGIN: f32 = 96.0;
-/// Touches that start this close to the top are for the on-screen buttons.
-pub const BUTTON_BAND: f32 = 110.0;
-/// The right stick fires once pushed this far.
-const FIRE_DEADZONE: f32 = 18.0;
-
-/// The smaller skill buttons around the dash button.
-pub const SKILL_RADIUS: f32 = 38.0;
-/// Where skills 2, 3 and 4 sit, from the dash button's centre: left,
-/// up-left and up, so a thumb resting on dash reaches them all.
-const SKILL_OFFSETS: [Vec2; 3] = [
-    Vec2::new(-122.0, 8.0),
-    Vec2::new(-92.0, -92.0),
-    Vec2::new(8.0, -122.0),
-];
-
-pub fn dash_button(window: &Window) -> Vec2 {
-    Vec2::new(window.width() - DASH_MARGIN, window.height() - DASH_MARGIN)
-}
-
-/// One on-screen action button.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TouchButton {
-    pub bit: u16,
-    pub centre: Vec2,
-    pub radius: f32,
-}
-
-/// The on-screen buttons for the skills a game lists (`bits`); just dash
-/// for games that list none.
-pub fn touch_buttons(window: &Window, bits: &[u16]) -> Vec<TouchButton> {
-    let dash = dash_button(window);
-    if bits.is_empty() {
-        return vec![TouchButton {
-            bit: buttons::DASH,
-            centre: dash,
-            radius: DASH_RADIUS,
-        }];
-    }
-    bits.iter()
-        .filter_map(|&bit| {
-            let slot = buttons::SKILLS.iter().position(|&b| b == bit)?;
-            Some(if slot == 0 {
-                TouchButton {
-                    bit,
-                    centre: dash,
-                    radius: DASH_RADIUS,
-                }
-            } else {
-                TouchButton {
-                    bit,
-                    centre: dash + SKILL_OFFSETS[slot - 1],
-                    radius: SKILL_RADIUS,
-                }
-            })
-        })
-        .collect()
-}
-
-/// What each active touch is doing.
-#[derive(Clone, Copy)]
-pub enum TouchRole {
-    Move {
-        origin: Vec2,
-        at: Vec2,
-    },
-    Aim {
-        origin: Vec2,
-        at: Vec2,
-    },
-    /// Holding an action button: its [`buttons`] bit.
-    Button(u16),
-}
-
-pub fn touch_roles(touches: &Touches, window: &Window, pads: &[TouchButton]) -> Vec<TouchRole> {
-    touches
-        .iter()
-        .filter(|t| t.start_position().y > BUTTON_BAND)
-        .map(|t| {
-            let (origin, at) = (t.start_position(), t.position());
-            // The nearest button the touch started on, if any.
-            let pressed = pads
-                .iter()
-                .filter(|b| origin.distance(b.centre) <= b.radius * 1.25)
-                .min_by(|a, b| {
-                    origin
-                        .distance(a.centre)
-                        .total_cmp(&origin.distance(b.centre))
-                });
-            if let Some(b) = pressed {
-                TouchRole::Button(b.bit)
-            } else if origin.x < window.width() / 2.0 {
-                TouchRole::Move { origin, at }
-            } else {
-                TouchRole::Aim { origin, at }
-            }
-        })
-        .collect()
-}
+use crate::touch::STICK_AIM_DISTANCE;
 
 /// Whether a control is held. Mouse buttons don't count while the pointer
 /// is over the interface.
@@ -136,8 +32,7 @@ fn dirs(b: &Binding, device: Device, held: &dyn Fn(Control) -> bool) -> Vec2 {
 }
 
 /// Keyboard and mouse, then gamepad, then touch, through the game's
-/// bindings (`live`). `skills` lists the skill buttons the game shows, for
-/// the touch layout.
+/// bindings (`live`) and touch layout.
 #[allow(clippy::too_many_arguments)]
 pub fn gather(
     keys: &ButtonInput<KeyCode>,
@@ -147,8 +42,8 @@ pub fn gather(
     gamepads: &Query<&Gamepad>,
     cam_height: f32,
     ui_wants_pointer: bool,
-    skills: &[u16],
     live: &Live,
+    touch: Option<(&mut TouchState, &Layout, CastMode)>,
 ) -> Input {
     let held = |c: Control| down(c, keys, mouse, gamepads, ui_wants_pointer);
     let mut mv = Vec2::ZERO;
@@ -216,35 +111,19 @@ pub fn gather(
         }
     }
 
-    // Touch: twin virtual sticks. While any finger is down, touch decides
-    // everything (Android may also mirror touches as mouse events).
-    if let Some(w) = window {
-        let roles = touch_roles(touches, w, &touch_buttons(w, skills));
-        if !roles.is_empty() {
-            mv = Vec2::ZERO;
-            fire = false;
-            bits = 0;
-            let mut aimed = false;
-            for role in roles {
-                match role {
-                    TouchRole::Move { origin, at } => {
-                        let d = at - origin;
-                        mv = Vec2::new(d.x, -d.y) / STICK_RADIUS;
-                    }
-                    TouchRole::Aim { origin, at } => {
-                        let d = at - origin;
-                        if d.length() > 4.0 {
-                            aim = Vec2::new(d.x, -d.y).normalize() * STICK_AIM_DISTANCE;
-                            aimed = true;
-                        }
-                        fire = d.length() > FIRE_DEADZONE;
-                    }
-                    TouchRole::Button(bit) => bits |= bit,
-                }
-            }
-            if !aimed && mv.length() > 0.1 {
-                // Face where you walk when only the left stick is used.
-                aim = mv.normalize() * STICK_AIM_DISTANCE;
+    // Touch: while any finger is down, touch decides everything (Android
+    // may also mirror touches as mouse events).
+    if let Some((state, layout, mode)) = touch {
+        let out = state.update(&crate::touch::fingers(touches), layout, mode);
+        if out.active {
+            mv = out.mv;
+            fire = out.fire;
+            bits = out.bits;
+            match out.aim {
+                Some(a) => aim = a,
+                // Face where you walk when only the move stick is used.
+                None if mv.length() > 0.1 => aim = mv.normalize() * STICK_AIM_DISTANCE,
+                None => {}
             }
         }
     }
@@ -301,15 +180,7 @@ mod tests {
         let mut state = bevy::ecs::system::SystemState::<Query<&Gamepad>>::new(app.world_mut());
         let pads = state.get(app.world()).unwrap();
         gather(
-            &keys,
-            &mouse,
-            &touches,
-            None,
-            &pads,
-            800.0,
-            false,
-            &[],
-            live,
+            &keys, &mouse, &touches, None, &pads, 800.0, false, live, None,
         )
     }
 
@@ -323,23 +194,6 @@ mod tests {
         assert_eq!(i.buttons, buttons::SKILL_2 | buttons::SKILL_4);
         let i = keyboard(&[KeyCode::ShiftLeft], &defaults());
         assert_eq!(i.buttons, buttons::DASH);
-    }
-
-    #[test]
-    fn touch_buttons_follow_the_game_skills() {
-        let w = Window::default();
-        // No skills listed: the plain dash button.
-        let legacy = touch_buttons(&w, &[]);
-        assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy[0].bit, buttons::DASH);
-        let all = touch_buttons(&w, &buttons::SKILLS);
-        assert_eq!(all.len(), 4);
-        // Buttons never overlap.
-        for (i, a) in all.iter().enumerate() {
-            for b in &all[i + 1..] {
-                assert!(a.centre.distance(b.centre) > a.radius + b.radius);
-            }
-        }
     }
 
     #[test]

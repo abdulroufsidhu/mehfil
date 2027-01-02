@@ -11,6 +11,8 @@ use crate::controls::{
 pub enum Menu {
     Main,
     Controls,
+    /// Moving and resizing the touch buttons.
+    Layout,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -418,11 +420,262 @@ pub(super) fn settings_controls(ui: &mut Ui, p: &mut Platform, v: &mut View) {
             });
         }
     });
+    touch_settings(ui, p, v, false);
     let actions = crate::controls::global_actions();
     let names: Vec<String> = actions.iter().map(|a| a.name.clone()).collect();
     wide_card(ui, s, |ui| {
         editor(ui, p, v, &Scope::Global, &actions, &names)
     });
+}
+
+/// A setting with − and + buttons. Returns the new value if it changed.
+fn stepper(
+    ui: &mut Ui,
+    v: &mut View,
+    label: &str,
+    value: u8,
+    step: u8,
+    min: u8,
+    max: u8,
+) -> Option<u8> {
+    let s = v.s;
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0 * s;
+        ui.label(
+            egui::RichText::new(format!("{label}: {value}%"))
+                .font(regular(16.0 * s))
+                .color(TEXT_2),
+        );
+        if button(ui, v, vec2(44.0 * s, 36.0 * s), "−", Kind::Secondary, false) && value > min {
+            out = Some(value.saturating_sub(step).max(min));
+        }
+        if button(ui, v, vec2(44.0 * s, 36.0 * s), "+", Kind::Secondary, false) && value < max {
+            out = Some((value + step).min(max));
+        }
+    });
+    out
+}
+
+/// Touch settings, for every game; in a match, also the way into this
+/// game's layout editor.
+fn touch_settings(ui: &mut Ui, p: &mut Platform, v: &mut View, in_match: bool) {
+    use crate::controls::CastMode;
+    let s = v.s;
+    card(ui, s, |ui| {
+        ui.label(
+            egui::RichText::new("Touch controls")
+                .font(bold(18.0 * s))
+                .color(TEXT),
+        );
+        body(
+            ui,
+            s,
+            "Drag on the left half to move and on the right half to aim and fire. Aimed skills, like a grenade, work like a MOBA's: drag from the button to aim, let go to cast, or drag onto Cancel.",
+        );
+        let t = p.controls.touch.clone();
+        let mut next = t.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0 * s, 10.0 * s);
+            ui.label(
+                egui::RichText::new("Aimed skills:")
+                    .font(regular(16.0 * s))
+                    .color(TEXT_2),
+            );
+            for (mode, label) in [
+                (CastMode::Aim, "Drag to aim"),
+                (CastMode::Quick, "Quick cast"),
+            ] {
+                let selected = t.cast == mode;
+                let w = text_width(ui, label, bold(15.0 * s)) + 32.0 * s;
+                if button(
+                    ui,
+                    v,
+                    vec2(w, 36.0 * s),
+                    label,
+                    Kind::Tab { selected },
+                    false,
+                ) {
+                    next.cast = mode;
+                }
+            }
+        });
+        if let Some(x) = stepper(ui, v, "Button size", t.size, 10, 60, 160) {
+            next.size = x;
+        }
+        if let Some(x) = stepper(ui, v, "Opacity", t.opacity, 10, 20, 100) {
+            next.opacity = x;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0 * s, 10.0 * s);
+            if toggle(ui, v, "Left-handed", t.left_handed) {
+                next.left_handed = !t.left_handed;
+            }
+            if toggle(ui, v, "Fixed sticks", t.fixed_sticks) {
+                next.fixed_sticks = !t.fixed_sticks;
+            }
+        });
+        if in_match {
+            let label = "Move buttons";
+            let w = text_width(ui, label, bold(18.0 * s)) + 48.0 * s;
+            if button(ui, v, vec2(w, 48.0 * s), label, Kind::Primary, false) {
+                p.layout_sel = None;
+                p.menu = Some(Menu::Layout);
+            }
+        }
+        if next != t {
+            p.controls.touch = next;
+            p.controls.save();
+        }
+    });
+}
+
+/// One thing the layout editor can move: (id, label, centre, radius).
+type Movable = (String, String, bevy::math::Vec2, f32);
+
+/// Full screen: the game's touch buttons, to drag where the player wants
+/// them and resize.
+fn layout_editor(ctx: &egui::Context, p: &mut Platform, v: &mut View) {
+    use crate::controls::Placed;
+    use crate::touch::BUTTON_BAND;
+    let s = v.s;
+    let screen = ctx.content_rect();
+    let size = bevy::math::Vec2::new(screen.width(), screen.height());
+    let Some(game) = p.sim.as_ref().map(|m| m.game.clone()) else {
+        return;
+    };
+    let layout = p.touch_layout_for(size);
+    // What can be moved: every button, and the sticks when they are fixed.
+    let mut items: Vec<Movable> = layout
+        .pads
+        .iter()
+        .map(|b| (b.id.clone(), b.label.clone(), b.centre, b.radius))
+        .collect();
+    if let Some(b) = layout.move_base {
+        items.push(("move".into(), "Move".into(), b, layout.stick_radius));
+    }
+    if let Some(b) = layout.aim_base {
+        items.push(("aim".into(), "Aim".into(), b, layout.stick_radius));
+    }
+    let placed_size = |p: &Platform, id: &str| {
+        p.controls
+            .layouts
+            .get(&game)
+            .and_then(|m| m.get(id))
+            .map(|x| x.size)
+            .unwrap_or(1.0)
+    };
+    let put = |p: &mut Platform, id: &str, at: bevy::math::Vec2, sz: f32| {
+        p.controls.layouts.entry(game.clone()).or_default().insert(
+            id.to_owned(),
+            Placed {
+                x: at.x / size.x,
+                y: at.y / size.y,
+                size: sz,
+            },
+        );
+    };
+    egui::Area::new(egui::Id::new("layout-editor"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+            ui.interact(screen, egui::Id::new("layout-backdrop"), Sense::click());
+            for (id, label, centre, radius) in &items {
+                let c = pos2(centre.x, centre.y);
+                let rect = Rect::from_center_size(c, vec2(radius * 2.0, radius * 2.0));
+                let resp =
+                    ui.interact(rect, egui::Id::new(("layout", id)), Sense::click_and_drag());
+                if resp.clicked() || resp.drag_started() {
+                    p.layout_sel = Some(id.clone());
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    let r = *radius;
+                    let at = bevy::math::Vec2::new(
+                        (centre.x + d.x).clamp(r, size.x - r),
+                        (centre.y + d.y).clamp(BUTTON_BAND + r, (size.y - r).max(BUTTON_BAND + r)),
+                    );
+                    let sz = placed_size(p, id);
+                    put(p, id, at, sz);
+                }
+                if resp.drag_stopped() {
+                    p.controls.save();
+                }
+                let selected = p.layout_sel.as_deref() == Some(id.as_str());
+                let ring = if selected {
+                    BLUE
+                } else {
+                    Color32::from_gray(200)
+                };
+                ui.painter().circle(
+                    c,
+                    *radius,
+                    Color32::from_rgba_unmultiplied(15, 17, 23, 190),
+                    Stroke::new(if selected { 3.0 } else { 2.0 }, ring),
+                );
+                let chars = label.chars().count().max(1) as f32;
+                let fs = (radius * 1.6 / (chars * 0.56)).min(15.0);
+                ui.painter()
+                    .text(c, Align2::CENTER_CENTER, label, bold(fs), TEXT);
+            }
+
+            // The toolbar, at the top where no button can go.
+            let bar = Rect::from_min_max(
+                screen.min + vec2(16.0, 12.0),
+                pos2(screen.max.x - 16.0, screen.min.y + BUTTON_BAND - 12.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same((14.0 * s) as u8), SURFACE);
+            ui.scope_builder(UiBuilder::new().max_rect(bar.shrink(10.0)), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0 * s;
+                    let sel = p
+                        .layout_sel
+                        .clone()
+                        .and_then(|id| items.iter().find(|i| i.0 == id).cloned());
+                    let text = match &sel {
+                        Some((id, label, _, _)) => {
+                            format!("{label}: size {:.0}%", placed_size(p, id) * 100.0)
+                        }
+                        None => "Drag a button to move it. Tap one to resize it.".into(),
+                    };
+                    ui.label(egui::RichText::new(text).font(bold(16.0 * s)).color(TEXT));
+                    if let Some((id, _, centre, _)) = &sel {
+                        let mut by = 0.0;
+                        if button(ui, v, vec2(44.0 * s, 40.0 * s), "−", Kind::Secondary, false) {
+                            by = -0.1;
+                        }
+                        if button(ui, v, vec2(44.0 * s, 40.0 * s), "+", Kind::Secondary, false) {
+                            by = 0.1;
+                        }
+                        if by != 0.0 {
+                            let sz = (placed_size(p, id) + by).clamp(0.6, 1.8);
+                            put(p, id, *centre, sz);
+                            p.controls.save();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, v, vec2(96.0 * s, 40.0 * s), "Done", Kind::Primary, true) {
+                            p.menu = Some(Menu::Controls);
+                        }
+                        if button(
+                            ui,
+                            v,
+                            vec2(96.0 * s, 40.0 * s),
+                            "Reset",
+                            Kind::Secondary,
+                            false,
+                        ) {
+                            p.controls.layouts.remove(&game);
+                            p.controls.save();
+                            p.layout_sel = None;
+                        }
+                    });
+                });
+            });
+        });
 }
 
 /// Like [`card`], but wide enough for the controls table.
@@ -459,50 +712,56 @@ pub fn show_menu(ctx: &egui::Context, p: &mut Platform) {
         touch: p.touch_seen,
     };
     let (pad_x, pad_top, pad_bottom) = class.padding(s);
-    egui::Area::new(egui::Id::new("match-menu"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(190));
-            // The backdrop takes clicks, so none reach the game.
-            ui.interact(screen, egui::Id::new("menu-backdrop"), Sense::click());
-            let panel = match page {
-                Menu::Main => {
-                    let size = vec2(
-                        (440.0 * s).min(screen.width() - 2.0 * pad_x),
-                        (if p.sim.as_ref().is_some_and(|m| m.can_pause()) {
-                            300.0
-                        } else {
-                            336.0
-                        } * s)
-                            .min(screen.height() - pad_top - pad_bottom),
-                    );
-                    Rect::from_center_size(screen.center(), size)
-                }
-                Menu::Controls => {
-                    let w = (1060.0 * s).min(screen.width() - 2.0 * pad_x);
-                    Rect::from_min_max(
-                        pos2(screen.center().x - w / 2.0, screen.min.y + pad_top),
-                        pos2(screen.center().x + w / 2.0, screen.max.y - pad_bottom),
-                    )
-                }
-            };
-            ui.painter()
-                .rect_filled(panel, CornerRadius::same((18.0 * s) as u8), SURFACE);
-            let inner = panel.shrink(24.0 * s);
-            ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| match page {
-                Menu::Main => main_menu(ui, p, &mut v),
-                Menu::Controls => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("menu-controls")
-                        .auto_shrink(false)
-                        .show(ui, |ui| controls_page(ui, p, &mut v));
-                }
+    if page == Menu::Layout {
+        layout_editor(ctx, p, &mut v);
+    } else {
+        egui::Area::new(egui::Id::new("match-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(190));
+                // The backdrop takes clicks, so none reach the game.
+                ui.interact(screen, egui::Id::new("menu-backdrop"), Sense::click());
+                let panel = match page {
+                    Menu::Main => {
+                        let size = vec2(
+                            (440.0 * s).min(screen.width() - 2.0 * pad_x),
+                            (if p.sim.as_ref().is_some_and(|m| m.can_pause()) {
+                                300.0
+                            } else {
+                                336.0
+                            } * s)
+                                .min(screen.height() - pad_top - pad_bottom),
+                        );
+                        Rect::from_center_size(screen.center(), size)
+                    }
+                    Menu::Controls | Menu::Layout => {
+                        let w = (1060.0 * s).min(screen.width() - 2.0 * pad_x);
+                        Rect::from_min_max(
+                            pos2(screen.center().x - w / 2.0, screen.min.y + pad_top),
+                            pos2(screen.center().x + w / 2.0, screen.max.y - pad_bottom),
+                        )
+                    }
+                };
+                ui.painter()
+                    .rect_filled(panel, CornerRadius::same((18.0 * s) as u8), SURFACE);
+                let inner = panel.shrink(24.0 * s);
+                ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| match page {
+                    Menu::Main => main_menu(ui, p, &mut v),
+                    Menu::Controls => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("menu-controls")
+                            .auto_shrink(false)
+                            .show(ui, |ui| controls_page(ui, p, &mut v));
+                    }
+                    Menu::Layout => {}
+                });
             });
-        });
+    }
     if nav.back {
         p.menu = match page {
+            Menu::Layout => Some(Menu::Controls),
             Menu::Controls => Some(Menu::Main),
             Menu::Main => None,
         };
@@ -588,5 +847,8 @@ fn controls_page(ui: &mut Ui, p: &mut Platform, v: &mut View) {
         s,
         &format!("Changes here apply to {title} only. Settings has the defaults for every game."),
     );
+    if p.touch_seen {
+        touch_settings(ui, p, v, true);
+    }
     editor(ui, p, v, &Scope::Game(game), &actions, &names);
 }
