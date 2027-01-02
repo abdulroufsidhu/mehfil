@@ -442,10 +442,20 @@ fn stepper(
     let mut out = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0 * s;
-        ui.label(
-            egui::RichText::new(format!("{label}: {value}%"))
-                .font(regular(16.0 * s))
-                .color(TEXT_2),
+        let text = format!("{label}: {value}%");
+        let w = text_width(ui, &text, regular(16.0 * s)) + 4.0;
+        let h = if v.touch {
+            (36.0 * s).max(MIN_TOUCH)
+        } else {
+            36.0 * s
+        };
+        ui.add_sized(
+            [w, h],
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .font(regular(16.0 * s))
+                    .color(TEXT_2),
+            ),
         );
         if button(ui, v, vec2(44.0 * s, 36.0 * s), "−", Kind::Secondary, false) && value > min {
             out = Some(value.saturating_sub(step).max(min));

@@ -147,7 +147,8 @@ pub fn layout(
         stick_radius,
         left_handed: settings.left_handed,
         opacity: settings.opacity.clamp(10, 100) as f32 / 100.0,
-        cancel: (mirror(Vec2::new(size.x - 110.0, 190.0)), 46.0),
+        // Up and to the left of the buttons, clear of them on any screen.
+        cancel: (mirror(Vec2::new(size.x - 300.0, BUTTON_BAND + 50.0)), 46.0),
     }
 }
 
