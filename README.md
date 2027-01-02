@@ -123,8 +123,14 @@ both up, because Android only accepts updates signed with the same key. Set
 `MEHFIL_KEYSTORE` and `MEHFIL_KEYSTORE_PASS` to use your own key instead.
 
 Touch controls: drag on the left half to move, on the right half to aim and
-fire, and tap the skill buttons around DASH. Menu and Network buttons sit at
-the top left; the Back button opens the menu in a match and leaves a lobby. The app holds a Wi-Fi
+fire, and tap the skill buttons around DASH. Aimed skills (an action with
+`cast = "point"` or `"direction"` and a `range`) work like a MOBA's: drag
+from the button to aim, let go to cast, or drag onto Cancel; a tap casts at
+once. Settings and the in-match Controls page set cast mode (drag to aim or
+quick cast), button size and opacity, left-handed layout and fixed sticks,
+and "Move buttons" drags and resizes each game's buttons. Menu and Network
+buttons sit at the top left; the Back button opens the menu in a match and
+leaves a lobby. The app holds a Wi-Fi
 multicast lock, because Android otherwise drops the beacons nearby devices use
 to find each other.
 

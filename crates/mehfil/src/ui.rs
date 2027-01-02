@@ -56,7 +56,6 @@ pub fn ui_system(
     mut contexts: EguiContexts,
     mut p: NonSendMut<Platform>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    touches: Res<Touches>,
     mut styled: Local<bool>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -80,7 +79,7 @@ pub fn ui_system(
                 } else {
                     end_panel(ctx, p, w);
                     if p.touch_seen {
-                        touch_overlay(ctx, w, &touches, p);
+                        touch_overlay(ctx, w, p);
                         touch_buttons(ctx, p);
                     } else {
                         skill_bar(ctx, p, w);
@@ -355,54 +354,126 @@ fn touch_buttons(ctx: &egui::Context, p: &mut Platform) {
         });
 }
 
-/// The virtual sticks, and the action buttons with their cooldowns.
-fn touch_overlay(ctx: &egui::Context, window: &Window, touches: &Touches, p: &Platform) {
-    use crate::input::{STICK_RADIUS, TouchRole, touch_buttons, touch_roles};
+/// The virtual sticks, the action buttons with their cooldowns, and the
+/// aim of a skill being dragged.
+fn touch_overlay(ctx: &egui::Context, window: &Window, p: &Platform) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::new("touch"),
     ));
-    let ring = Color32::from_rgba_unmultiplied(255, 255, 255, 50);
+    let layout = &p.touch_layout;
+    let alpha = layout.opacity;
+    let ring = Color32::from_rgba_unmultiplied(255, 255, 255, (50.0 * alpha) as u8);
     let bar = p.sim.as_ref().and_then(|s| s.skills);
     let skills: Vec<Skill> = bar
         .map(|b| b.skills[..b.count as usize].to_vec())
         .unwrap_or_default();
-    let bits: Vec<u16> = skills.iter().map(|s| s.button).collect();
-    let pads = touch_buttons(window, &bits);
-    let roles = touch_roles(touches, window, &pads);
-    for pad in &pads {
-        let down = roles
-            .iter()
-            .any(|r| matches!(r, TouchRole::Button(b) if *b == pad.bit));
+    let pos = |v: Vec2| egui::pos2(v.x, v.y);
+
+    // Fixed sticks, where they wait.
+    for base in [layout.move_base, layout.aim_base].into_iter().flatten() {
+        if !p.touch.sticks.iter().any(|st| st.origin == base) {
+            painter.circle_stroke(pos(base), layout.stick_radius, Stroke::new(2.0, ring));
+        }
+    }
+    for pad in &layout.pads {
+        let down = p.touch.held & pad.bit != 0 || p.touch.casts.iter().any(|c| c.bit == pad.bit);
         let skill = skills.iter().find(|s| s.button == pad.bit);
-        let label = skill.map(|s| s.name().to_owned()).unwrap_or("Dash".into());
         skill_disc(
             &painter,
-            egui::pos2(pad.centre.x, pad.centre.y),
+            pos(pad.centre),
             pad.radius,
             skill,
-            &label,
+            &pad.label,
             down,
+            alpha,
         );
     }
-    for role in roles {
-        let (origin, at, color) = match role {
-            TouchRole::Move { origin, at } => (origin, at, c32(OUTLINE_SELF)),
-            TouchRole::Aim { origin, at } => (origin, at, c32(OUTLINE_ENEMY)),
-            TouchRole::Button(_) => continue,
-        };
-        let off = (at - origin).clamp_length_max(STICK_RADIUS);
-        painter.circle_stroke(
-            egui::pos2(origin.x, origin.y),
-            STICK_RADIUS,
-            Stroke::new(2.0, ring),
-        );
+    for st in &p.touch.sticks {
+        let color = c32(if st.moves {
+            OUTLINE_SELF
+        } else {
+            OUTLINE_ENEMY
+        });
+        let off = (st.at - st.origin).clamp_length_max(layout.stick_radius);
+        painter.circle_stroke(pos(st.origin), layout.stick_radius, Stroke::new(2.0, ring));
         painter.circle_filled(
-            egui::pos2(origin.x + off.x, origin.y + off.y),
-            26.0,
+            pos(st.origin + off),
+            layout.stick_radius * 0.37,
             color.linear_multiply(0.5),
         );
     }
+
+    if p.touch.casts.is_empty() {
+        return;
+    }
+    // Where the skill will land, drawn in the world around the player (the
+    // camera is centred on them).
+    let cam_h = p
+        .sim
+        .as_ref()
+        .map(|s| s.vm.frame.header.cam_height.max(100.0))
+        .unwrap_or(800.0);
+    let ppw = window.height().max(1.0) / cam_h;
+    let me = egui::pos2(window.width() / 2.0, window.height() / 2.0);
+    let mut cancelling = false;
+    for c in &p.touch.casts {
+        cancelling |= c.cancelling;
+        let color = if c.cancelling {
+            Color32::from_rgb(0xff, 0x4d, 0x5e)
+        } else {
+            skills
+                .iter()
+                .find(|s| s.button == c.bit)
+                .map(|s| c32(s.color))
+                .unwrap_or(Color32::WHITE)
+        };
+        let range = if c.range > 0.0 { c.range } else { 300.0 } * ppw;
+        painter.circle_stroke(me, range, Stroke::new(2.0, color.gamma_multiply(0.45)));
+        let Some(aim) = c.aim else { continue };
+        let at = me + egui::vec2(aim.x, -aim.y) * ppw;
+        match c.cast {
+            crate::controls::Cast::Point => {
+                painter.line_segment([me, at], Stroke::new(2.0, color.gamma_multiply(0.5)));
+                painter.circle(
+                    at,
+                    34.0,
+                    color.gamma_multiply(0.18),
+                    Stroke::new(2.5, color),
+                );
+            }
+            _ => {
+                let dir = (at - me).normalized();
+                painter.line_segment([me, at], Stroke::new(8.0, color.gamma_multiply(0.35)));
+                let side = egui::vec2(-dir.y, dir.x) * 14.0;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        at + dir * 10.0,
+                        at - dir * 16.0 + side,
+                        at - dir * 16.0 - side,
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+    let (c, r) = layout.cancel;
+    let (fill, fg) = if cancelling {
+        (Color32::from_rgb(0xff, 0x4d, 0x5e), Color32::WHITE)
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(15, 17, 23, 170),
+            Color32::from_gray(220),
+        )
+    };
+    painter.circle(
+        pos(c),
+        r,
+        fill,
+        Stroke::new(2.0, Color32::from_rgb(0xff, 0x4d, 0x5e)),
+    );
+    painter.text(pos(c), Align2::CENTER_CENTER, "Cancel", bold(14.0), fg);
 }
 
 /// How far through its cooldown a skill is: 1 when ready.
@@ -432,7 +503,9 @@ fn skill_disc(
     skill: Option<&Skill>,
     label: &str,
     down: bool,
+    alpha: f32,
 ) {
+    let fade = |c: Color32| c.gamma_multiply(alpha);
     let color = skill.map(|s| c32(s.color)).unwrap_or(Color32::WHITE);
     let ready = skill.map(readiness).unwrap_or(1.0);
     let fill = if down {
@@ -442,7 +515,12 @@ fn skill_disc(
     } else {
         Color32::from_rgba_unmultiplied(15, 17, 23, 110)
     };
-    painter.circle(c, r, fill, Stroke::new(2.0, color.gamma_multiply(0.25)));
+    painter.circle(
+        c,
+        r,
+        fade(fill),
+        Stroke::new(2.0, fade(color.gamma_multiply(0.25))),
+    );
     arc(
         painter,
         c,
@@ -450,10 +528,15 @@ fn skill_disc(
         ready,
         Stroke::new(
             4.0,
-            color.gamma_multiply(if ready >= 1.0 { 0.9 } else { 0.55 }),
+            fade(color.gamma_multiply(if ready >= 1.0 { 0.9 } else { 0.55 })),
         ),
     );
-    let text = Color32::from_rgba_unmultiplied(255, 255, 255, if ready >= 1.0 { 210 } else { 120 });
+    let text = fade(Color32::from_rgba_unmultiplied(
+        255,
+        255,
+        255,
+        if ready >= 1.0 { 210 } else { 120 },
+    ));
     match skill.filter(|s| s.cooldown > 0) {
         Some(s) => {
             painter.text(
@@ -461,7 +544,7 @@ fn skill_disc(
                 Align2::CENTER_CENTER,
                 seconds_left(s),
                 bold(r * 0.55),
-                Color32::WHITE,
+                fade(Color32::WHITE),
             );
         }
         None => {

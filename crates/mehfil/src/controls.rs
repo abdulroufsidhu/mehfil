@@ -183,6 +183,79 @@ pub struct ActionDecl {
     pub keys: Vec<Control>,
     #[serde(default, deserialize_with = "lenient")]
     pub pad: Vec<Control>,
+    /// Buttons: how a touch screen casts it. Aimed casts put the aim where
+    /// the player drags, then press the button when they let go.
+    #[serde(default)]
+    pub cast: Cast,
+    /// Aimed casts: how far, in world units, a full drag reaches.
+    #[serde(default)]
+    pub range: f32,
+}
+
+/// How a button is cast from a touch screen.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Cast {
+    /// Pressed while held.
+    #[default]
+    Tap,
+    /// Dragged to pick a direction.
+    Direction,
+    /// Dragged to pick a spot, up to `range` away.
+    Point,
+}
+
+/// How the player likes aimed skills cast on touch screens.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CastMode {
+    /// Drag to aim and let go to cast; a plain tap casts at once. Drag onto
+    /// Cancel to change your mind.
+    #[default]
+    Aim,
+    /// Every tap casts at once, where you are aiming.
+    Quick,
+}
+
+/// Touch screen settings, for every game.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct TouchSettings {
+    /// Button size, in percent.
+    pub size: u8,
+    /// Button opacity, in percent.
+    pub opacity: u8,
+    /// Move on the right, aim and skills on the left.
+    pub left_handed: bool,
+    /// Sticks stay where the layout puts them, rather than appearing under
+    /// the thumb.
+    pub fixed_sticks: bool,
+    pub cast: CastMode,
+}
+
+impl Default for TouchSettings {
+    fn default() -> Self {
+        Self {
+            size: 100,
+            opacity: 85,
+            left_handed: false,
+            fixed_sticks: false,
+            cast: CastMode::Aim,
+        }
+    }
+}
+
+/// Where the player put one touch control: its centre as a fraction of the
+/// screen, and its size relative to the default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "one")]
+    pub size: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl ActionDecl {
@@ -194,6 +267,8 @@ impl ActionDecl {
             bit,
             keys: Vec::new(),
             pad: Vec::new(),
+            cast: Cast::Tap,
+            range: 0.0,
         }
     }
 
@@ -519,6 +594,10 @@ pub struct Controls {
     pub global: BTreeMap<String, Binding>,
     /// Per-game bindings: game id → action id → binding.
     pub games: BTreeMap<String, BTreeMap<String, Binding>>,
+    pub touch: TouchSettings,
+    /// Per-game touch layouts: game id → control id (an action's, or
+    /// "move" and "aim" for fixed sticks) → where it is.
+    pub layouts: BTreeMap<String, BTreeMap<String, Placed>>,
 }
 
 impl Default for Controls {
@@ -527,6 +606,8 @@ impl Default for Controls {
             deadzone: 15,
             global: BTreeMap::new(),
             games: BTreeMap::new(),
+            touch: TouchSettings::default(),
+            layouts: BTreeMap::new(),
         }
     }
 }
